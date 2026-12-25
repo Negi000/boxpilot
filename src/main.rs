@@ -3,6 +3,8 @@ mod config;
 mod daemon;
 mod doctor;
 mod protocol;
+mod proxy;
+mod tunnel;
 
 use anyhow::Result;
 

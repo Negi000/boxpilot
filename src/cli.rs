@@ -1,10 +1,14 @@
 use crate::config::{
-    load_config, normalize_unit_name, sample_config_toml, save_config, validate_service_name,
-    RestartPolicy, ServiceConfig, StatePaths,
+    extract_listen_port, load_config, normalize_route_prefix, normalize_unit_name,
+    normalize_upstream_addr, sample_config_toml, save_config, validate_service_name,
+    RestartPolicy, RouteConfig, ServiceConfig, StatePaths,
 };
 use crate::daemon::{ensure_daemon_running, is_daemon_running, run_daemon, send_request};
 use crate::doctor::{self, format_bytes};
-use crate::protocol::{Request, ServiceStatus};
+use crate::protocol::{ProxyStatus, Request, ServiceStatus};
+use crate::tunnel::{
+    ensure_cloudflared, extract_trycloudflare_url, fetch_to_stdout_or_file, TUNNEL_SERVICE_NAME,
+};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::collections::BTreeMap;
@@ -78,7 +82,7 @@ pub enum Commands {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Show status of all supervised services
+    /// Show status of all supervised services, proxy, and tunnel
     #[command(visible_alias = "ps")]
     Status {
         /// Output status as pretty JSON
@@ -115,7 +119,24 @@ pub enum Commands {
         #[arg(short = 'f', long)]
         follow: bool,
     },
-    /// Stop all services and shut down the daemon
+    /// Manage the built-in single-port HTTP/WebSocket/static reverse proxy
+    Proxy {
+        #[command(subcommand)]
+        action: ProxyCommands,
+    },
+    /// Manage zero-port public HTTPS exposure via Cloudflare Tunnel
+    Tunnel {
+        #[command(subcommand)]
+        action: TunnelCommands,
+    },
+    /// Download an HTTP/HTTPS URL using built-in Rust TLS (no curl/wget/ca-certs needed)
+    Fetch {
+        url: String,
+        /// Optional output file path (prints to stdout when omitted)
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+    },
+    /// Stop all services, proxy, and shut down the daemon
     Down,
     /// Configure automatic `boxpilot up` on login shell startup (~/.profile)
     Autostart {
@@ -131,6 +152,56 @@ pub enum Commands {
     /// Internal background daemon entrypoint
     #[command(hide = true)]
     DaemonRun,
+}
+
+#[derive(Subcommand)]
+pub enum ProxyCommands {
+    /// Show reverse proxy status and mounted routes
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable the built-in reverse proxy
+    Enable {
+        /// Address and port to bind (e.g. 0.0.0.0:18080)
+        #[arg(long)]
+        listen: Option<String>,
+    },
+    /// Disable the built-in reverse proxy
+    Disable,
+    /// Mount a route prefix to an upstream HTTP/WebSocket port or static directory
+    Route {
+        /// Path prefix (e.g. /, /game, /ai)
+        prefix: String,
+        /// Upstream host:port or http://host:port
+        #[arg(long, conflicts_with = "static_dir")]
+        upstream: Option<String>,
+        /// Local directory containing static files (e.g. HTML5/Wasm game)
+        #[arg(long, conflicts_with = "upstream")]
+        static_dir: Option<PathBuf>,
+        /// Keep the matched prefix when forwarding to upstream
+        #[arg(long)]
+        no_strip_prefix: bool,
+    },
+    /// Remove a mounted route prefix
+    Rm { prefix: String },
+}
+
+#[derive(Subcommand)]
+pub enum TunnelCommands {
+    /// Start a Cloudflare Quick Tunnel (or named tunnel with --token)
+    Start {
+        /// Target local URL (defaults to boxpilot proxy on 127.0.0.1:<port>)
+        #[arg(long)]
+        target: Option<String>,
+        /// Optional Cloudflare Tunnel token for a persistent custom domain
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Show tunnel status and current trycloudflare.com URL
+    Status,
+    /// Stop and remove the tunnel service
+    Stop,
 }
 
 pub fn run_entrypoint() -> Result<()> {
@@ -237,16 +308,18 @@ pub fn run_entrypoint() -> Result<()> {
             }
         }
         Commands::Status { json } => {
-            let services = if is_daemon_running(&paths) {
+            let daemon_up = is_daemon_running(&paths);
+            let (services, proxy) = if daemon_up {
                 let resp = send_request(&paths, &Request::Status)?;
-                resp.services.unwrap_or_default()
+                (resp.services.unwrap_or_default(), resp.proxy)
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(&services)?);
             } else {
-                print_status_table(&services, is_daemon_running(&paths));
+                let tunnel_url = read_active_tunnel_url(&paths, &services);
+                print_status_table(&services, daemon_up, proxy.as_ref(), tunnel_url.as_deref());
             }
         }
         Commands::Start {
@@ -325,6 +398,15 @@ pub fn run_entrypoint() -> Result<()> {
             let log_path = paths.service_log(&name);
             show_logs(&log_path, lines, follow)?;
         }
+        Commands::Proxy { action } => {
+            handle_proxy_command(&paths, action)?;
+        }
+        Commands::Tunnel { action } => {
+            handle_tunnel_command(&paths, action)?;
+        }
+        Commands::Fetch { url, output } => {
+            fetch_to_stdout_or_file(&url, output.as_deref())?;
+        }
         Commands::Down => {
             if !is_daemon_running(&paths) {
                 println!("boxpilot daemon is not running");
@@ -373,10 +455,305 @@ pub fn run_entrypoint() -> Result<()> {
     Ok(())
 }
 
+fn handle_proxy_command(paths: &StatePaths, action: ProxyCommands) -> Result<()> {
+    match action {
+        ProxyCommands::Status { json } => {
+            let status = if is_daemon_running(paths) {
+                let resp = send_request(paths, &Request::Status)?;
+                resp.proxy
+            } else {
+                let cfg = load_config(&paths.config)?;
+                Some(ProxyStatus {
+                    enabled: cfg.proxy.enabled,
+                    listening: false,
+                    listen: cfg.proxy.listen,
+                    routes: cfg.proxy.routes,
+                    last_error: None,
+                })
+            };
+            let st = status.unwrap();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                let state = if !st.enabled {
+                    "disabled"
+                } else if st.listening {
+                    "listening"
+                } else {
+                    "error"
+                };
+                println!("Proxy: {} ({})", state, st.listen);
+                if let Some(ref err) = st.last_error {
+                    println!("Error: {}", err);
+                }
+                if st.routes.is_empty() {
+                    println!("Routes: (none)");
+                } else {
+                    println!("Routes:");
+                    for (prefix, cfg) in &st.routes {
+                        let target = if let Some(ref u) = cfg.upstream {
+                            format!("upstream -> {} (strip_prefix={})", u, cfg.strip_prefix)
+                        } else if let Some(ref s) = cfg.static_dir {
+                            format!("static -> {}", s)
+                        } else {
+                            "unconfigured".to_string()
+                        };
+                        println!("  {:<16} {}", prefix, target);
+                    }
+                }
+            }
+        }
+        ProxyCommands::Enable { listen } => {
+            paths.ensure_dirs()?;
+            let mut cfg = load_config(&paths.config)?;
+            cfg.proxy.enabled = true;
+            if let Some(addr) = listen {
+                extract_listen_port(&addr)?;
+                cfg.proxy.listen = addr;
+            }
+            save_config(&paths.config, &cfg)?;
+            ensure_daemon_running(paths)?;
+            let resp = send_request(paths, &Request::Reload)?;
+            if !resp.ok {
+                anyhow::bail!("{}", resp.message);
+            }
+            println!("{}", resp.message);
+        }
+        ProxyCommands::Disable => {
+            let mut cfg = load_config(&paths.config)?;
+            cfg.proxy.enabled = false;
+            save_config(&paths.config, &cfg)?;
+            if is_daemon_running(paths) {
+                let resp = send_request(paths, &Request::Reload)?;
+                if !resp.ok {
+                    anyhow::bail!("{}", resp.message);
+                }
+                println!("{}", resp.message);
+            } else {
+                println!("proxy disabled in {}", paths.config.display());
+            }
+        }
+        ProxyCommands::Route {
+            prefix,
+            upstream,
+            static_dir,
+            no_strip_prefix,
+        } => {
+            let norm_prefix = normalize_route_prefix(&prefix)?;
+            let route_cfg = match (upstream, static_dir) {
+                (Some(u), None) => RouteConfig {
+                    upstream: Some(normalize_upstream_addr(&u)?),
+                    static_dir: None,
+                    strip_prefix: !no_strip_prefix,
+                },
+                (None, Some(d)) => {
+                    let abs = fs::canonicalize(&d)
+                        .with_context(|| format!("static_dir '{}' not found", d.display()))?;
+                    if !abs.is_dir() {
+                        anyhow::bail!("static_dir '{}' is not a directory", abs.display());
+                    }
+                    RouteConfig {
+                        upstream: None,
+                        static_dir: Some(abs.to_string_lossy().into_owned()),
+                        strip_prefix: true,
+                    }
+                }
+                _ => anyhow::bail!("specify exactly one of --upstream or --static-dir"),
+            };
+
+            paths.ensure_dirs()?;
+            let mut cfg = load_config(&paths.config)?;
+            cfg.proxy.enabled = true;
+            cfg.proxy.routes.insert(norm_prefix.clone(), route_cfg);
+            save_config(&paths.config, &cfg)?;
+
+            ensure_daemon_running(paths)?;
+            let resp = send_request(paths, &Request::Reload)?;
+            if !resp.ok {
+                anyhow::bail!("{}", resp.message);
+            }
+            println!("mounted '{}' ({})", norm_prefix, resp.message);
+        }
+        ProxyCommands::Rm { prefix } => {
+            let norm_prefix = normalize_route_prefix(&prefix)?;
+            let mut cfg = load_config(&paths.config)?;
+            let removed = cfg.proxy.routes.remove(&norm_prefix).is_some();
+            save_config(&paths.config, &cfg)?;
+            if is_daemon_running(paths) {
+                let resp = send_request(paths, &Request::Reload)?;
+                if !resp.ok {
+                    anyhow::bail!("{}", resp.message);
+                }
+            }
+            if removed {
+                println!("removed route '{}'", norm_prefix);
+            } else {
+                println!("route '{}' was not configured", norm_prefix);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_tunnel_command(paths: &StatePaths, action: TunnelCommands) -> Result<()> {
+    match action {
+        TunnelCommands::Start { target, token } => {
+            paths.ensure_dirs()?;
+            let mut cfg = load_config(&paths.config)?;
+
+            let tunnel_target = match target {
+                Some(t) => t,
+                None => {
+                    cfg.proxy.enabled = true;
+                    let port = extract_listen_port(&cfg.proxy.listen)?;
+                    format!("http://127.0.0.1:{}", port)
+                }
+            };
+
+            let (cloudflared_bin, cert_path) = ensure_cloudflared(paths)?;
+
+            let log_path = paths.service_log(TUNNEL_SERVICE_NAME);
+            let _ = fs::remove_file(&log_path);
+
+            let cmd_args = if let Some(ref tok) = token {
+                vec![
+                    cloudflared_bin.to_string_lossy().into_owned(),
+                    "tunnel".to_string(),
+                    "--no-autoupdate".to_string(),
+                    "--protocol".to_string(),
+                    "http2".to_string(),
+                    "run".to_string(),
+                    "--token".to_string(),
+                    tok.clone(),
+                ]
+            } else {
+                vec![
+                    cloudflared_bin.to_string_lossy().into_owned(),
+                    "tunnel".to_string(),
+                    "--no-autoupdate".to_string(),
+                    "--protocol".to_string(),
+                    "http2".to_string(),
+                    "--url".to_string(),
+                    tunnel_target.clone(),
+                ]
+            };
+
+            let mut env = BTreeMap::new();
+            env.insert(
+                "SSL_CERT_FILE".to_string(),
+                cert_path.to_string_lossy().into_owned(),
+            );
+
+            cfg.services.insert(
+                TUNNEL_SERVICE_NAME.to_string(),
+                ServiceConfig {
+                    command: build_command_string(&cmd_args),
+                    cwd: None,
+                    env,
+                    restart: RestartPolicy::Always,
+                    restart_delay_ms: 3000,
+                    autostart: true,
+                    health_port: None,
+                },
+            );
+            save_config(&paths.config, &cfg)?;
+
+            ensure_daemon_running(paths)?;
+            let reload = send_request(paths, &Request::Reload)?;
+            if !reload.ok {
+                anyhow::bail!("{}", reload.message);
+            }
+            let _ = send_request(
+                paths,
+                &Request::Restart {
+                    name: TUNNEL_SERVICE_NAME.to_string(),
+                },
+            )?;
+
+            if token.is_some() {
+                println!("started named Cloudflare Tunnel (service '{}')", TUNNEL_SERVICE_NAME);
+                return Ok(());
+            }
+
+            eprintln!(
+                "waiting for Cloudflare Quick Tunnel URL -> {} ...",
+                tunnel_target
+            );
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                if let Ok(log) = fs::read_to_string(&log_path) {
+                    if let Some(url) = extract_trycloudflare_url(&log) {
+                        println!("tunnel ready: {}", url);
+                        return Ok(());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            println!(
+                "tunnel started, but URL not printed within 20s; check `boxpilot logs {}`",
+                TUNNEL_SERVICE_NAME
+            );
+        }
+        TunnelCommands::Status => {
+            if !is_daemon_running(paths) {
+                println!("tunnel: stopped (daemon is not running)");
+                return Ok(());
+            }
+            let resp = send_request(paths, &Request::Status)?;
+            let svcs = resp.services.unwrap_or_default();
+            if let Some(svc) = svcs.iter().find(|s| s.name == TUNNEL_SERVICE_NAME) {
+                println!(
+                    "tunnel: {} (pid={}, restarts={})",
+                    svc.state,
+                    svc.pid
+                        .map(|p| p.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
+                    svc.restarts
+                );
+                if let Some(url) = read_active_tunnel_url(paths, &svcs) {
+                    println!("url:    {}", url);
+                }
+            } else {
+                println!("tunnel: not configured");
+            }
+        }
+        TunnelCommands::Stop => {
+            if is_daemon_running(paths) {
+                let _ = send_request(
+                    paths,
+                    &Request::Remove {
+                        name: TUNNEL_SERVICE_NAME.to_string(),
+                    },
+                )?;
+            }
+            let mut cfg = load_config(&paths.config)?;
+            let removed = cfg.services.remove(TUNNEL_SERVICE_NAME).is_some();
+            save_config(&paths.config, &cfg)?;
+            if removed {
+                println!("stopped and removed '{}'", TUNNEL_SERVICE_NAME);
+            } else {
+                println!("tunnel was not configured");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_active_tunnel_url(paths: &StatePaths, services: &[ServiceStatus]) -> Option<String> {
+    let running = services
+        .iter()
+        .any(|s| s.name == TUNNEL_SERVICE_NAME && s.state == "running");
+    if !running {
+        return None;
+    }
+    let log_path = paths.service_log(TUNNEL_SERVICE_NAME);
+    let content = fs::read_to_string(log_path).ok()?;
+    extract_trycloudflare_url(&content)
+}
+
 fn run_systemctl_shim(args: &[String]) -> Result<i32> {
     let paths = StatePaths::resolve();
 
-    // Filter out simple flags like --no-pager / -q for compatibility.
     let mut positional: Vec<&str> = Vec::new();
     for arg in args {
         match arg.as_str() {
@@ -487,12 +864,11 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
         }
         "status" => {
             let running = is_daemon_running(&paths);
-            let svcs = if running {
-                send_request(&paths, &Request::Status)?
-                    .services
-                    .unwrap_or_default()
+            let (svcs, proxy) = if running {
+                let resp = send_request(&paths, &Request::Status)?;
+                (resp.services.unwrap_or_default(), resp.proxy)
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
             if let Some(raw_unit) = positional.get(1) {
                 let unit = normalize_unit_name(raw_unit);
@@ -504,20 +880,21 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
                     Ok(4)
                 }
             } else {
-                print_status_table(&svcs, running);
+                let tunnel_url = read_active_tunnel_url(&paths, &svcs);
+                print_status_table(&svcs, running, proxy.as_ref(), tunnel_url.as_deref());
                 Ok(if running { 0 } else { 3 })
             }
         }
         "list-units" => {
             let running = is_daemon_running(&paths);
-            let svcs = if running {
-                send_request(&paths, &Request::Status)?
-                    .services
-                    .unwrap_or_default()
+            let (svcs, proxy) = if running {
+                let resp = send_request(&paths, &Request::Status)?;
+                (resp.services.unwrap_or_default(), resp.proxy)
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
-            print_status_table(&svcs, running);
+            let tunnel_url = read_active_tunnel_url(&paths, &svcs);
+            print_status_table(&svcs, running, proxy.as_ref(), tunnel_url.as_deref());
             Ok(0)
         }
         other => {
@@ -550,10 +927,35 @@ fn print_systemctl_unit(svc: &ServiceStatus) {
     println!("  Command: {}", svc.command);
 }
 
-fn print_status_table(services: &[ServiceStatus], daemon_up: bool) {
+fn print_status_table(
+    services: &[ServiceStatus],
+    daemon_up: bool,
+    proxy: Option<&ProxyStatus>,
+    tunnel_url: Option<&str>,
+) {
     if !daemon_up {
         println!("boxpilot daemon is not running.");
         return;
+    }
+    if let Some(p) = proxy {
+        if p.enabled {
+            if p.listening {
+                println!(
+                    "Proxy  : listening on {} ({} route(s))",
+                    p.listen,
+                    p.routes.len()
+                );
+            } else {
+                println!(
+                    "Proxy  : error on {} ({})",
+                    p.listen,
+                    p.last_error.as_deref().unwrap_or("unknown")
+                );
+            }
+        }
+    }
+    if let Some(url) = tunnel_url {
+        println!("Tunnel : {}", url);
     }
     if services.is_empty() {
         println!("No services registered. Use `boxpilot run <name> -- <cmd>` to add one.");
@@ -668,7 +1070,6 @@ fn show_logs(log_path: &Path, lines: usize, follow: bool) -> Result<()> {
             Err(_) => continue,
         };
         if len < pos {
-            // File rotated or truncated.
             pos = 0;
         }
         if len > pos {

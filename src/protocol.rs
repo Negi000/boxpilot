@@ -1,4 +1,6 @@
+use crate::config::RouteConfig;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +22,8 @@ pub struct Response {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<ServiceStatus>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyStatus>,
 }
 
 impl Response {
@@ -28,6 +32,7 @@ impl Response {
             ok: true,
             message: message.into(),
             services: None,
+            proxy: None,
         }
     }
 
@@ -36,16 +41,32 @@ impl Response {
             ok: false,
             message: message.into(),
             services: None,
+            proxy: None,
         }
     }
 
-    pub fn with_services(message: impl Into<String>, services: Vec<ServiceStatus>) -> Self {
+    pub fn with_status(
+        message: impl Into<String>,
+        services: Vec<ServiceStatus>,
+        proxy: ProxyStatus,
+    ) -> Self {
         Self {
             ok: true,
             message: message.into(),
             services: Some(services),
+            proxy: Some(proxy),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyStatus {
+    pub enabled: bool,
+    pub listening: bool,
+    pub listen: String,
+    pub routes: BTreeMap<String, RouteConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

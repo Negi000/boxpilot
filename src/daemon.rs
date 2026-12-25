@@ -1,5 +1,6 @@
 use crate::config::{load_config, ServiceConfig, StatePaths};
 use crate::protocol::{read_rss_bytes, Request, Response, ServiceStatus};
+use crate::proxy::{ProxyRuntime, SharedProxyRuntime};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -86,6 +87,7 @@ impl RuntimeService {
 struct DaemonState {
     paths: StatePaths,
     services: BTreeMap<String, Arc<Mutex<RuntimeService>>>,
+    proxy: SharedProxyRuntime,
 }
 
 pub fn send_request(paths: &StatePaths, req: &Request) -> Result<Response> {
@@ -193,9 +195,10 @@ async fn daemon_main(paths: StatePaths) -> Result<()> {
     let state = Arc::new(Mutex::new(DaemonState {
         paths: paths.clone(),
         services: BTreeMap::new(),
+        proxy: Arc::new(Mutex::new(ProxyRuntime::new())),
     }));
 
-    // Auto-start services configured with autostart = true
+    // Auto-start services configured with autostart = true and apply proxy config
     if let Err(e) = reload_services(&state, true).await {
         eprintln!("[{}] failed to load initial config: {e:#}", utc_timestamp_now());
     }
@@ -242,6 +245,11 @@ async fn daemon_main(paths: StatePaths) -> Result<()> {
         }
     }
 
+    let proxy = {
+        let guard = state.lock().await;
+        Arc::clone(&guard.proxy)
+    };
+    proxy.lock().await.stop().await;
     stop_all_services(&state).await;
     let _ = fs::remove_file(&paths.sock);
     let _ = fs::remove_file(&paths.daemon_pid);
@@ -303,7 +311,12 @@ async fn process_request(
         },
         Request::Status => {
             let list = collect_statuses(state).await;
-            Response::with_services("ok", list)
+            let proxy = {
+                let guard = state.lock().await;
+                Arc::clone(&guard.proxy)
+            };
+            let proxy_status = proxy.lock().await.status();
+            Response::with_status("ok", list, proxy_status)
         }
         Request::Shutdown => {
             let _ = shutdown_tx.send(true);
@@ -313,11 +326,14 @@ async fn process_request(
 }
 
 async fn reload_services(state: &Arc<Mutex<DaemonState>>, start_autostart: bool) -> Result<String> {
-    let config_path = {
+    let (config_path, proxy) = {
         let guard = state.lock().await;
-        guard.paths.config.clone()
+        (guard.paths.config.clone(), Arc::clone(&guard.proxy))
     };
     let cfg = load_config(&config_path)?;
+    proxy.lock().await.apply_config(&cfg.proxy).await;
+    let proxy_status = proxy.lock().await.status();
+
     let mut started = 0usize;
     let mut to_start = Vec::new();
 
@@ -349,10 +365,22 @@ async fn reload_services(state: &Arc<Mutex<DaemonState>>, start_autostart: bool)
         }
     }
 
+    let proxy_msg = if !proxy_status.enabled {
+        "proxy=off".to_string()
+    } else if proxy_status.listening {
+        format!("proxy={}", proxy_status.listen)
+    } else {
+        format!(
+            "proxy=error({})",
+            proxy_status.last_error.as_deref().unwrap_or("unknown")
+        )
+    };
+
     Ok(format!(
-        "reloaded {} service(s), started {}",
+        "reloaded {} service(s), started {}, {}",
         cfg.services.len(),
-        started
+        started,
+        proxy_msg
     ))
 }
 

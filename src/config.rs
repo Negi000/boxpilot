@@ -13,6 +13,8 @@ pub struct StatePaths {
     pub daemon_pid: PathBuf,
     pub daemon_log: PathBuf,
     pub logs_dir: PathBuf,
+    pub bins_dir: PathBuf,
+    pub certs_dir: PathBuf,
 }
 
 impl StatePaths {
@@ -35,6 +37,8 @@ impl StatePaths {
         let daemon_pid = home.join("daemon.pid");
         let daemon_log = home.join("daemon.log");
         let logs_dir = home.join("logs");
+        let bins_dir = home.join("bin");
+        let certs_dir = home.join("certs");
         Self {
             home,
             config,
@@ -42,12 +46,18 @@ impl StatePaths {
             daemon_pid,
             daemon_log,
             logs_dir,
+            bins_dir,
+            certs_dir,
         }
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {
         fs::create_dir_all(&self.logs_dir)
             .with_context(|| format!("failed to create state dir {}", self.logs_dir.display()))?;
+        fs::create_dir_all(&self.bins_dir)
+            .with_context(|| format!("failed to create bin dir {}", self.bins_dir.display()))?;
+        fs::create_dir_all(&self.certs_dir)
+            .with_context(|| format!("failed to create certs dir {}", self.certs_dir.display()))?;
         Ok(())
     }
 
@@ -63,7 +73,47 @@ impl StatePaths {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Config {
     #[serde(default)]
+    pub proxy: ProxyConfig,
+    #[serde(default)]
     pub services: BTreeMap<String, ServiceConfig>,
+}
+
+fn default_proxy_listen() -> String {
+    "0.0.0.0:18080".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_proxy_listen")]
+    pub listen: String,
+    #[serde(default)]
+    pub routes: BTreeMap<String, RouteConfig>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: default_proxy_listen(),
+            routes: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouteConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_dir: Option<String>,
+    #[serde(default = "default_true")]
+    pub strip_prefix: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, ValueEnum)]
@@ -79,10 +129,6 @@ fn default_restart_delay_ms() -> u64 {
     2000
 }
 
-fn default_autostart() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServiceConfig {
     pub command: String,
@@ -94,7 +140,7 @@ pub struct ServiceConfig {
     pub restart: RestartPolicy,
     #[serde(default = "default_restart_delay_ms")]
     pub restart_delay_ms: u64,
-    #[serde(default = "default_autostart")]
+    #[serde(default = "default_true")]
     pub autostart: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_port: Option<u16>,
@@ -146,10 +192,94 @@ pub fn normalize_unit_name(unit: &str) -> String {
     unit.strip_suffix(".service").unwrap_or(unit).to_string()
 }
 
+pub fn normalize_route_prefix(prefix: &str) -> Result<String> {
+    let trimmed = prefix.trim();
+    if !trimmed.starts_with('/') {
+        anyhow::bail!("route prefix '{}' must start with '/'", prefix);
+    }
+    if trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.chars().any(|c| c.is_whitespace())
+    {
+        anyhow::bail!(
+            "route prefix '{}' must not contain whitespace, '?', or '#'",
+            prefix
+        );
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(stripped.to_string())
+    }
+}
+
+pub fn normalize_upstream_addr(upstream: &str) -> Result<String> {
+    let trimmed = upstream.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if trimmed.starts_with("https://") {
+        anyhow::bail!(
+            "https:// upstream '{}' is not supported yet; use plain http://host:port or host:port",
+            upstream
+        );
+    } else {
+        trimmed
+    };
+    let host_port = rest.trim_end_matches('/');
+    if host_port.contains('/') || host_port.contains('?') || host_port.contains('#') {
+        anyhow::bail!(
+            "upstream '{}' must be host:port without a path (e.g. 127.0.0.1:3000)",
+            upstream
+        );
+    }
+    let (host, port_str) = host_port
+        .rsplit_once(':')
+        .with_context(|| format!("upstream '{}' must include a port (e.g. 127.0.0.1:3000)", upstream))?;
+    if host.is_empty() {
+        anyhow::bail!("upstream '{}' is missing a host", upstream);
+    }
+    let port: u16 = port_str
+        .parse()
+        .with_context(|| format!("invalid port '{}' in upstream '{}'", port_str, upstream))?;
+    if port == 0 {
+        anyhow::bail!("upstream port must be 1..65535");
+    }
+    Ok(format!("{}:{}", host, port))
+}
+
+pub fn extract_listen_port(listen: &str) -> Result<u16> {
+    let (_host, port_str) = listen
+        .rsplit_once(':')
+        .with_context(|| format!("invalid proxy listen address '{}'", listen))?;
+    let port: u16 = port_str
+        .parse()
+        .with_context(|| format!("invalid port in proxy listen address '{}'", listen))?;
+    if port == 0 {
+        anyhow::bail!("proxy listen port must be 1..65535");
+    }
+    Ok(port)
+}
+
 pub fn sample_config_toml() -> &'static str {
     r#"# boxpilot configuration
 # Add services manually or run:
 #   boxpilot run my-app --health-port 3000 -- node server.js
+# Add proxy routes:
+#   boxpilot proxy route /game --static-dir /root/my-game
+#   boxpilot proxy route /ai --upstream 127.0.0.1:8000
+
+[proxy]
+enabled = false
+listen = "0.0.0.0:18080"
+
+# [proxy.routes."/game"]
+# static_dir = "/root/my-game"
+# strip_prefix = true
+
+# [proxy.routes."/ai"]
+# upstream = "127.0.0.1:8000"
+# strip_prefix = true
 
 # [services.ai-agent]
 # command = "python3 agent.py"
@@ -176,6 +306,25 @@ mod tests {
     #[test]
     fn test_config_toml_roundtrip() {
         let mut cfg = Config::default();
+        cfg.proxy.enabled = true;
+        cfg.proxy.listen = "127.0.0.1:18080".to_string();
+        cfg.proxy.routes.insert(
+            "/game".to_string(),
+            RouteConfig {
+                upstream: None,
+                static_dir: Some("/root/game".to_string()),
+                strip_prefix: true,
+            },
+        );
+        cfg.proxy.routes.insert(
+            "/ai".to_string(),
+            RouteConfig {
+                upstream: Some("127.0.0.1:8000".to_string()),
+                static_dir: None,
+                strip_prefix: true,
+            },
+        );
+
         let mut env = BTreeMap::new();
         env.insert("PORT".to_string(), "3000".to_string());
         cfg.services.insert(
@@ -220,5 +369,37 @@ mod tests {
         assert!(validate_service_name("").is_err());
         assert!(validate_service_name("../bad").is_err());
         assert!(validate_service_name("bad name").is_err());
+    }
+
+    #[test]
+    fn test_normalize_route_prefix() {
+        assert_eq!(normalize_route_prefix("/").unwrap(), "/");
+        assert_eq!(normalize_route_prefix("///").unwrap(), "/");
+        assert_eq!(normalize_route_prefix("/game/").unwrap(), "/game");
+        assert_eq!(normalize_route_prefix("/game/api").unwrap(), "/game/api");
+        assert!(normalize_route_prefix("game").is_err());
+        assert!(normalize_route_prefix("/game?foo=1").is_err());
+        assert!(normalize_route_prefix("/game#top").is_err());
+        assert!(normalize_route_prefix("/my game").is_err());
+    }
+
+    #[test]
+    fn test_normalize_upstream_addr() {
+        assert_eq!(
+            normalize_upstream_addr("127.0.0.1:3000").unwrap(),
+            "127.0.0.1:3000"
+        );
+        assert_eq!(
+            normalize_upstream_addr("http://127.0.0.1:8080/").unwrap(),
+            "127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_upstream_addr("localhost:9000").unwrap(),
+            "localhost:9000"
+        );
+        assert!(normalize_upstream_addr("https://127.0.0.1:8443").is_err());
+        assert!(normalize_upstream_addr("127.0.0.1:3000/api").is_err());
+        assert!(normalize_upstream_addr("127.0.0.1").is_err());
+        assert!(normalize_upstream_addr("127.0.0.1:0").is_err());
     }
 }
