@@ -1,8 +1,16 @@
 # boxpilot
 
+[![ci](https://github.com/Negi000/boxpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/Negi000/boxpilot/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/Negi000/boxpilot)](https://github.com/Negi000/boxpilot/releases)
+[![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+
 English | [日本語](README.md)
 
-A lightweight, single static Rust binary that bundles a rootless process supervisor, single-port reverse proxy, real-time TUI dashboard, Cloudflare Tunnel manager, and a **Docker-free Supabase core** — built for restricted Linux sandboxes (e.g., Altare without `systemd` or Docker, under `proot -0`) as well as regular VPS instances.
+**No Docker. No systemd. One 3.3 MB Rust binary for process supervision, HTTPS exposure, and a lightweight Supabase Core.**
+
+Built for restricted Linux sandboxes (Altare, Pterodactyl panels, `proot -0` containers) as well as regular lightweight VPS instances — bundling a rootless process supervisor, single-port reverse proxy, real-time TUI dashboard, Cloudflare Tunnel manager, and a **Docker-free Supabase Core**.
+
+![boxpilot TUI demo](docs/demo.svg)
 
 ## Key Features
 - **Single static binary (`musl`)**: Zero runtime dependencies (`v0.6.0`: ~`3.3 MB`), with built-in TLS, TUI, and `.tar.xz` extraction.

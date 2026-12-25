@@ -1,8 +1,16 @@
 # boxpilot
 
+[![ci](https://github.com/Negi000/boxpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/Negi000/boxpilot/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/Negi000/boxpilot)](https://github.com/Negi000/boxpilot/releases)
+[![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+
 [English](README.en.md) | 日本語
 
-`systemd` や `Docker` が使えない制限付きLinuxサンドボックス（Altare 等）から、通常の軽量VPSまで幅広く動く、Rust製の超軽量・単一バイナリの非特権プロセスマネージャ＆内蔵リバースプロキシ＆TUIダッシュボード＆**Docker無しSupabaseスターター**です。
+**Docker も systemd も不要。3.3 MB の単一 Rust バイナリで、常駐管理・HTTPS 公開・超軽量 Supabase コアを動かす。**
+
+Altare / Pterodactyl 系パネル / `proot` コンテナなどの制限付き Linux サンドボックスから、通常の軽量 VPS まで幅広く動作する、非特権プロセスマネージャ＆内蔵リバースプロキシ＆TUI ダッシュボード＆**Docker 無し Supabase スターター**です。
+
+![boxpilot TUI demo](docs/demo.svg)
 
 ## 特徴
 - **単一バイナリ（静的リンク `musl`）**: 依存ライブラリゼロ、置くだけで動作（`v0.6.0`: 約 `3.3 MB`・TLSスタック＆TUI＆`.tar.xz`展開器内蔵）。
