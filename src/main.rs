@@ -7,6 +7,7 @@ mod proxy;
 mod supabase;
 mod tui;
 mod tunnel;
+mod update;
 
 use anyhow::Result;
 

@@ -1148,7 +1148,14 @@ pub fn supabase_status(paths: &StatePaths) -> Result<()> {
     println!("=== hakokeel supabase status ===");
     for name in targets {
         if let Some(s) = svcs.iter().find(|x| x.name == name) {
-            let rss = s.rss_bytes.unwrap_or(0);
+            let rss = if s.state == "running" {
+                s.pid
+                    .and_then(crate::protocol::read_rss_bytes)
+                    .or(s.rss_bytes)
+                    .unwrap_or(0)
+            } else {
+                s.rss_bytes.unwrap_or(0)
+            };
             total_rss += rss;
             println!(
                 "{:<16} {:<10} pid={:<6} rss={:.1} MiB  port={}",
@@ -1165,7 +1172,7 @@ pub fn supabase_status(paths: &StatePaths) -> Result<()> {
         }
     }
     println!(
-        "Total Supabase RSS: {:.1} MiB",
+        "Total Supabase Mem (tree PSS/RSS): {:.1} MiB",
         total_rss as f64 / (1024.0 * 1024.0)
     );
 

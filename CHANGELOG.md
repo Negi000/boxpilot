@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.3 — process-tree memory, cgroup working-set stats & SHA-256 self-update
+- Process-tree memory: `read_rss_bytes` now scans `/proc` to aggregate the full descendant + process-group tree (including `setsid` grandchildren), preferring kernel PSS from `smaps_rollup` to avoid double-counting shared pages (e.g. Postgres workers). Refreshed client-side in `status`, `supabase status`, `systemctl status`, and `top` for seamless compatibility with older running daemons; table column labeled `MEM(TREE)`.
+- cgroup v2 memory clarity: `doctor` and `top` now parse `/sys/fs/cgroup/memory.stat` to report working set (`current - inactive_file`) alongside `anon` and reclaimable `cache` instead of misleading raw page-cache totals.
+- Update detection & self-update: added `src/update.rs`, `hakokeel update` (`--check`, `--json`, `--version`, `--restart`, `--force`), 6h cached startup check in interactive `hakokeel top` (`HAKOKEEL_NO_UPDATE_CHECK=1` to opt out), yellow header update badge, and `U` key background self-update. Verifies `.sha256` + `--version` smoke test and atomically replaces the canonical executable without interrupting running services unless `--restart` is passed.
+- `install.sh`: atomic same-directory staging rename to prevent `ETXTBSY` when upgrading a running host.
+
 ## 0.6.2 — project renamed to hakokeel
 - Renamed crate, binary, GitHub repository, config directory (`~/.hakokeel`), config/socket filenames (`hakokeel.toml`, `hakokeel.sock`), health endpoint (`/__hakokeel/health`), PG paths (`/var/lib/hakokeel`, `/tmp/hakokeel-pg*`), tunnel service (`hakokeel-tunnel`), and env vars (`HAKOKEEL_*`) from `boxpilot` to `hakokeel`.
 - Upgrade compatibility: `install-shims` cleanly replaces a legacy `/usr/local/bin/systemctl -> boxpilot` symlink, and `autostart` strips legacy `# >>> boxpilot autostart >>>` blocks from `~/.profile`.

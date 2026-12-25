@@ -17,11 +17,21 @@ pub struct SystemReport {
     pub server_port: Option<String>,
     pub memory_cgroup_max_bytes: Option<u64>,
     pub memory_cgroup_current_bytes: Option<u64>,
+    pub memory_cgroup_working_bytes: Option<u64>,
+    pub memory_cgroup_anon_bytes: Option<u64>,
+    pub memory_cgroup_cache_bytes: Option<u64>,
     pub memory_host_total_bytes: Option<u64>,
     pub cpu_cgroup_max_cores: Option<f64>,
     pub cpu_host_parallelism: Option<usize>,
     pub capabilities: Capabilities,
     pub listening_tcp_ports: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct CgroupMemoryStat {
+    pub anon_bytes: u64,
+    pub file_bytes: u64,
+    pub inactive_file_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,6 +72,18 @@ pub fn collect_report() -> SystemReport {
     let memory_cgroup_current_bytes = fs::read_to_string("/sys/fs/cgroup/memory.current")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok());
+    let memory_cgroup_stat = fs::read_to_string("/sys/fs/cgroup/memory.stat")
+        .ok()
+        .map(|s| parse_cgroup_memory_stat(&s));
+    let (memory_cgroup_working_bytes, memory_cgroup_anon_bytes, memory_cgroup_cache_bytes) =
+        match (memory_cgroup_current_bytes, memory_cgroup_stat) {
+            (Some(cur), Some(st)) => (
+                Some(cur.saturating_sub(st.inactive_file_bytes)),
+                Some(st.anon_bytes),
+                Some(st.file_bytes),
+            ),
+            _ => (None, None, None),
+        };
     let memory_host_total_bytes = fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|s| parse_meminfo_total_bytes(&s));
@@ -107,6 +129,9 @@ pub fn collect_report() -> SystemReport {
         server_port,
         memory_cgroup_max_bytes,
         memory_cgroup_current_bytes,
+        memory_cgroup_working_bytes,
+        memory_cgroup_anon_bytes,
+        memory_cgroup_cache_bytes,
         memory_host_total_bytes,
         cpu_cgroup_max_cores,
         cpu_host_parallelism,
@@ -168,7 +193,19 @@ pub fn format_report(r: &SystemReport) -> String {
         None => out.push_str("Memory max (cgroup) : unlimited / unavailable\n"),
     }
     if let Some(cur) = r.memory_cgroup_current_bytes {
-        out.push_str(&format!("Memory cur (cgroup) : {}\n", format_bytes(cur)));
+        if let Some(work) = r.memory_cgroup_working_bytes {
+            let anon = r.memory_cgroup_anon_bytes.unwrap_or(0);
+            let cache = r.memory_cgroup_cache_bytes.unwrap_or(0);
+            out.push_str(&format!(
+                "Memory cur (cgroup) : {} working / {} total (anon: {}, cache: {})\n",
+                format_bytes(work),
+                format_bytes(cur),
+                format_bytes(anon),
+                format_bytes(cache),
+            ));
+        } else {
+            out.push_str(&format!("Memory cur (cgroup) : {}\n", format_bytes(cur)));
+        }
     }
     match r.memory_host_total_bytes {
         Some(bytes) => out.push_str(&format!("Memory total (host) : {}\n", format_bytes(bytes))),
@@ -399,6 +436,26 @@ pub fn parse_proc_net_tcp_ports(content: &str) -> Vec<u16> {
     ports.into_iter().collect()
 }
 
+pub fn parse_cgroup_memory_stat(content: &str) -> CgroupMemoryStat {
+    let mut stat = CgroupMemoryStat::default();
+    for line in content.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(key), Some(val_str)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        let Ok(val) = val_str.parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "anon" => stat.anon_bytes = val,
+            "file" => stat.file_bytes = val,
+            "inactive_file" => stat.inactive_file_bytes = val,
+            _ => {}
+        }
+    }
+    stat
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +465,21 @@ mod tests {
         assert_eq!(parse_cgroup_memory_max("4724461568\n"), Some(4724461568));
         assert_eq!(parse_cgroup_memory_max("max\n"), None);
         assert_eq!(parse_cgroup_memory_max(""), None);
+    }
+
+    #[test]
+    fn test_parse_cgroup_memory_stat() {
+        let sample = "\
+anon 445644800
+file 2621440000
+kernel 123456
+inactive_file 2500000000
+active_file 121440000
+";
+        let st = parse_cgroup_memory_stat(sample);
+        assert_eq!(st.anon_bytes, 445_644_800);
+        assert_eq!(st.file_bytes, 2_621_440_000);
+        assert_eq!(st.inactive_file_bytes, 2_500_000_000);
     }
 
     #[test]

@@ -177,6 +177,24 @@ pub enum Commands {
         #[arg(long, conflicts_with_all = ["enable", "disable"])]
         status: bool,
     },
+    /// Check for or install the latest hakokeel release (SHA-256 verified)
+    Update {
+        /// Only check if a newer release is available without modifying the binary
+        #[arg(long)]
+        check: bool,
+        /// Output update check result as JSON (with --check)
+        #[arg(long)]
+        json: bool,
+        /// Specific release tag to install (e.g. v0.6.3)
+        #[arg(long = "version")]
+        target_version: Option<String>,
+        /// Restart the running hakokeel daemon after updating (briefly restarts supervised services)
+        #[arg(long)]
+        restart: bool,
+        /// Reinstall even if already on the latest version
+        #[arg(long)]
+        force: bool,
+    },
     /// Install non-systemd compatibility symlinks (e.g. /usr/local/bin/systemctl)
     InstallShims,
     /// Internal background daemon entrypoint
@@ -380,12 +398,13 @@ pub fn run_entrypoint() -> Result<()> {
         }
         Commands::Status { json } => {
             let daemon_up = is_daemon_running(&paths);
-            let (services, proxy) = if daemon_up {
+            let (mut services, proxy) = if daemon_up {
                 let resp = send_request(&paths, &Request::Status)?;
                 (resp.services.unwrap_or_default(), resp.proxy)
             } else {
                 (Vec::new(), None)
             };
+            refresh_service_memory(&mut services);
             if json {
                 println!("{}", serde_json::to_string_pretty(&services)?);
             } else {
@@ -542,6 +561,67 @@ pub fn run_entrypoint() -> Result<()> {
                     if enabled { "enabled" } else { "disabled" },
                     profile.display()
                 );
+            }
+        }
+        Commands::Update {
+            check,
+            json,
+            target_version,
+            restart,
+            force,
+        } => {
+            if check {
+                let res = crate::update::check_for_update(&paths, true)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else if res.update_available {
+                    println!(
+                        "update available: {} -> {} ({})",
+                        res.current_version, res.latest_version, res.release_url
+                    );
+                    println!("Run 'hakokeel update' to upgrade.");
+                } else {
+                    println!("hakokeel is up to date ({})", res.current_version);
+                }
+            } else {
+                match crate::update::perform_self_update(&paths, target_version.as_deref(), force)?
+                {
+                    crate::update::UpdateOutcome::AlreadyUpToDate { version } => {
+                        println!("hakokeel is already up to date ({})", version);
+                    }
+                    crate::update::UpdateOutcome::Updated {
+                        from,
+                        to,
+                        binary_path,
+                    } => {
+                        println!(
+                            "updated hakokeel {} -> {} ({})",
+                            from,
+                            to,
+                            binary_path.display()
+                        );
+                        if is_daemon_running(&paths) {
+                            if restart {
+                                let _ = send_request(&paths, &Request::Shutdown);
+                                let deadline = Instant::now() + Duration::from_secs(9);
+                                while Instant::now() < deadline && is_daemon_running(&paths) {
+                                    std::thread::sleep(Duration::from_millis(100));
+                                }
+                                let st = std::process::Command::new(&binary_path)
+                                    .arg("up")
+                                    .status()
+                                    .context("failed to restart updated hakokeel daemon")?;
+                                if !st.success() {
+                                    anyhow::bail!("restarting updated daemon failed ({})", st);
+                                }
+                            } else {
+                                println!(
+                                    "note: running daemon keeps existing services uninterrupted; run 'hakokeel down && hakokeel up' (or 'hakokeel update --restart') when ready to reload the daemon."
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
         Commands::InstallShims => {
@@ -1008,12 +1088,13 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
         }
         "status" => {
             let running = is_daemon_running(&paths);
-            let (svcs, proxy) = if running {
+            let (mut svcs, proxy) = if running {
                 let resp = send_request(&paths, &Request::Status)?;
                 (resp.services.unwrap_or_default(), resp.proxy)
             } else {
                 (Vec::new(), None)
             };
+            refresh_service_memory(&mut svcs);
             if let Some(raw_unit) = positional.get(1) {
                 let unit = normalize_unit_name(raw_unit);
                 if let Some(svc) = svcs.iter().find(|s| s.name == unit) {
@@ -1031,12 +1112,13 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
         }
         "list-units" => {
             let running = is_daemon_running(&paths);
-            let (svcs, proxy) = if running {
+            let (mut svcs, proxy) = if running {
                 let resp = send_request(&paths, &Request::Status)?;
                 (resp.services.unwrap_or_default(), resp.proxy)
             } else {
                 (Vec::new(), None)
             };
+            refresh_service_memory(&mut svcs);
             let tunnel_url = read_active_tunnel_url(&paths, &svcs);
             print_status_table(&svcs, running, proxy.as_ref(), tunnel_url.as_deref());
             Ok(0)
@@ -1044,6 +1126,16 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
         other => {
             eprintln!("systemctl (hakokeel): unsupported subcommand '{}'", other);
             Ok(1)
+        }
+    }
+}
+
+fn refresh_service_memory(services: &mut [ServiceStatus]) {
+    for s in services.iter_mut() {
+        if s.state == "running" {
+            if let Some(pid) = s.pid {
+                s.rss_bytes = crate::protocol::read_rss_bytes(pid).or(s.rss_bytes);
+            }
         }
     }
 }
@@ -1063,7 +1155,7 @@ fn print_systemctl_unit(svc: &ServiceStatus) {
         println!(" Main PID: {}", pid);
     }
     if let Some(rss) = svc.rss_bytes {
-        println!("   Memory: {}", format_bytes(rss));
+        println!("   Memory: {} (tree PSS/RSS)", format_bytes(rss));
     }
     println!(" Restarts: {}", svc.restarts);
     if let Some(code) = svc.last_exit_code {
@@ -1108,7 +1200,7 @@ fn print_status_table(
     }
     println!(
         "{:<18} {:<10} {:<8} {:<9} {:<9} {:<12} {:<6}",
-        "NAME", "STATE", "PID", "UPTIME", "RESTARTS", "MEMORY", "PORT"
+        "NAME", "STATE", "PID", "UPTIME", "RESTARTS", "MEM(TREE)", "PORT"
     );
     for s in services {
         let pid = s

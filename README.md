@@ -8,7 +8,7 @@
 
 **Docker も systemd も不要。3.7 MB の単一 Rust バイナリで、常駐管理・HTTPS 公開・軽量 Supabase 互換コアを動かす。**
 
-Altare / Pterodactyl 系パネル / `proot` コンテナなどの制限付き Linux サンドボックスから、通常の軽量 VPS まで動作する、**開発初期段階（`v0.6.2`）**の個人開発・小規模運用向けツールです。
+Altare / Pterodactyl 系パネル / `proot` コンテナなどの制限付き Linux サンドボックスから、通常の軽量 VPS まで動作する、**開発初期段階（`v0.6.3`）**の個人開発・小規模運用向けツールです。
 名前の由来は **`hako`（箱）+ `keel`（竜骨）** — 小さな箱の底で揺れずに支える基盤をイメージしています（旧名 `boxpilot`）。
 
 ![hakokeel TUI demo](docs/demo.svg)
@@ -17,12 +17,12 @@ Altare / Pterodactyl 系パネル / `proot` コンテナなどの制限付き Li
 > （Docker・systemd 無しの proot 環境、2026-12-25〜観測中）
 
 ## 特徴
-- **単一バイナリ（静的リンク `musl`）**: 依存ライブラリゼロ、置くだけで動作（`v0.6.2`: `x86_64` 約 `3.7 MB`・`panic = "unwind"` 維持によりタスク単位の panic でデーモン全体が落ちない構成）。
-- **堅牢な非特権プロセスマネージャ**: `systemd` や `cgroups` 操作権限がない `proot -0` 環境でも動作。指数バックオフ再起動、`max_restarts` 上限による `failed` 状態遷移（無関係なリロードでの自動再起動を抑止）、稼働中 TCP ヘルスチェック（`health_port`）、親終了時の孫プロセスへの `SIGTERM` 猶予付き清掃、5 MiB ログローテーション、`systemctl` 互換シムを搭載。
+- **単一バイナリ（静的リンク `musl`）**: 依存ライブラリゼロ、置くだけで動作（`v0.6.3`: `x86_64` 約 `3.7 MB`・`panic = "unwind"` 維持によりタスク単位の panic でデーモン全体が落ちない構成）。
+- **堅牢な非特権プロセスマネージャ**: `systemd` や `cgroups` 操作権限がない `proot -0` 環境でも動作。指数バックオフ再起動、`max_restarts` 上限による `failed` 状態遷移（無関係なリロードでの自動再起動を抑止）、稼働中 TCP ヘルスチェック（`health_port`）、親終了時の孫プロセスへの `SIGTERM` 猶予付き清掃、5 MiB ログローテーション、`systemctl` 互換シム、**プロセスツリー全体の PSS/RSS メモリ集計（`MEM(TREE)`）**を搭載。
 - **Docker 無し Supabase 互換コア（縮小版）**: `hakokeel supabase up` で **PostgreSQL（＋`pgvector`）＋ PostgREST (`/rest/v1`) ＋ Supabase Auth (`/auth/v1`) ＋ Kong 互換 API ゲートウェイ** を起動。初回に CSPRNG でランダム `JWT_SECRET` / HS256 `anon`・`service_role` キーを生成し、内部ポートも空きポートを自動割当します。
 - **単一ポート内蔵リバースプロキシ**: HTTP/1.1・SSE・WebSocket Upgrade・静的ファイル配信（`.wasm` 等 MIME 判定＋パストラバーサル／ドットファイル／シンボリックリンク脱出防止）を 1 ポートに集約。
 - **追加ポートゼロで HTTPS 公開**: `hakokeel tunnel start` で、素のコンテナ（`curl` / `ca-certificates` 無し）からでも自動で CA バンドル＆SHA-256 検証済み `cloudflared` を取得し、公開 HTTPS URL（`trycloudflare.com` または独自ドメイン `--token`）を発行。
-- **リアルタイム TUI ダッシュボード**: `hakokeel top`（`ui` / `dash`）で cgroup v2 実メモリ・CPU 上限・OOM kill・スロットル回数、サービス状態、プロキシ／トンネル情報、ライブカラーログを 1 画面で監視・操作（非 TTY 向けの `--once` 出力にも対応）。
+- **リアルタイム TUI ダッシュボード＆自己アップデート**: `hakokeel top`（`ui` / `dash`）で cgroup v2 実使用（`working`）メモリ・回収可能キャッシュ内訳・CPU 上限・OOM・スロットル回数、サービス状態、プロキシ／トンネル情報、ライブカラーログを監視・操作。新バージョン検知バッジと `U` キー／`hakokeel update` で SHA-256 検証付きの原子的な自己アップデートに対応（非 TTY 向け `--once` 出力あり）。
 
 ## Supabase 互換範囲（重要）
 
@@ -54,7 +54,7 @@ Altare / Pterodactyl 系パネル / `proot` コンテナなどの制限付き Li
 - Storage・Realtime・Edge Functions・Studio を含む**フル機能の本番 Supabase** が必要な場合（公式セルフホストまたはマネージド版を推奨）。
 - 大規模・高可用性クラスタや複数ノード構成（Docker / Kubernetes を推奨）。
 - Windows / macOS（Linux `x86_64` / `aarch64` の `musl` 静的バイナリのみ対応）。
-- 成熟した長期運用実績が必須のミッションクリティカル用途（現在 `v0.6.2` の初期リリースです）。
+- 成熟した長期運用実績が必須のミッションクリティカル用途（現在 `v0.6.3` の初期リリースです）。
 
 ## インストール
 
@@ -116,11 +116,18 @@ hakokeel rm my-ai
 # 自動起動・互換シム
 hakokeel autostart --enable
 hakokeel install-shims
+
+# 更新確認・自己アップデート（SHA-256検証付き・既定では稼働中サービスを止めない）
+hakokeel update --check
+hakokeel update                # バイナリのみ原子的に置換
+hakokeel update --restart      # 置換後にデーモンも再起動
+# 自動更新チェックを無効化する環境変数: HAKOKEEL_NO_UPDATE_CHECK=1
 ```
 
 ### TUI キー操作（`hakokeel top`）
 - `↑` / `↓` (`j` / `k`): サービス選択
 - `s`: 起動 / `x`: 停止 / `r`: 再起動 / `u`: デーモン起動・設定リロード
+- `U`: 最新リリースへ自己アップデート（SHA-256 検証付き・バックグラウンド実行・稼働中サービスは止めない）
 - `p`: リバースプロキシ ON/OFF 切替
 - `t`: Cloudflare Quick Tunnel 開始/停止（バックグラウンド実行）
 - `PgUp` / `PgDn` (`g` / `G`): ログスクロール（`G` で最新行へ追従復帰）
@@ -140,7 +147,8 @@ hakokeel install-shims
 
 - **Phase 1–5（完了）**: 環境診断 (`doctor`)・非特権スーパーバイザ・リバプロ＆トンネル・TUI ダッシュボード・Docker 無し Supabase 互換コア
 - **Phase 6 / v0.6.0（完了）**: セキュリティハードニング・OSS 公開基盤整備（CI / Release / ライセンス / 日英ドキュメント）
-- **v0.6.2（現在）**: デーモン生存性・信頼性強化（`panic = "unwind"`、本番コード `unwrap` ゼロ、指数バックオフ＋`max_restarts`/`failed` 状態、稼働中 TCP ヘルスチェック、孫プロセス `SIGTERM` 猶予清掃、動的ポート割当、マルチディストロ PG 探索、統合テスト拡充、互換範囲と制約の明記）
+- **v0.6.1–v0.6.2（完了）**: デーモン生存性強化（`panic = "unwind"`・本番 `unwrap` ゼロ・指数バックオフ・稼働中 TCP ヘルスチェック・孫プロセス `SIGTERM` 清掃）・`hakokeel` へ改名
+- **v0.6.3（現在）**: 実戦記録 #1 反映（プロセスツリー PSS/RSS メモリ集計・cgroup v2 working-set / cache 分離表示・更新検知＆SHA-256 自己アップデート `hakokeel update` / TUI `U`・原子的 `install.sh`）
 
 ## ライセンス
 

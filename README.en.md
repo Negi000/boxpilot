@@ -8,18 +8,21 @@ English | [日本語](README.md)
 
 **No Docker. No systemd. One 3.7 MB Rust binary for rootless supervision, HTTPS exposure, and a minimal Docker-free Supabase-compatible core.**
 
-An **early-stage (`v0.6.2`)** tool built for personal projects, restricted Linux sandboxes (Altare, Pterodactyl panels, `proot -0` containers), and small VPS instances.
+An **early-stage (`v0.6.3`)** tool built for personal projects, restricted Linux sandboxes (Altare, Pterodactyl panels, `proot -0` containers), and small VPS instances.
 Named from **`hako` (箱 / box) + `keel`** — the backbone that keeps a small box steady (formerly `boxpilot`).
 
 ![hakokeel TUI demo](docs/demo.svg)
 
+> Field report (Japanese): [Running Supabase Core and Hermes on an Altare sandbox](docs/field-report-01-altare.md)
+> (no Docker/systemd, `proot` environment, observing since 2026-12-25)
+
 ## Key Features
-- **Single static binary (`musl`)**: Zero runtime dependencies (`v0.6.2`: ~`3.7 MB` on `x86_64`). Keeps `panic = "unwind"` in release builds so a panic in one task cannot abort the supervisor daemon.
-- **Resilient rootless supervisor**: Works without `systemd` or cgroup write access (including `proot -0`). Includes exponential backoff, `max_restarts` limit transitioning to `failed` (not auto-restarted on unrelated reloads), runtime TCP health checks (`health_port`), graceful `SIGTERM` cleanup of surviving grandchildren (1s grace before `SIGKILL`), 5 MiB log rotation, and a basic `systemctl` shim.
+- **Single static binary (`musl`)**: Zero runtime dependencies (`v0.6.3`: ~`3.7 MB` on `x86_64`). Keeps `panic = "unwind"` in release builds so a panic in one task cannot abort the supervisor daemon.
+- **Resilient rootless supervisor**: Works without `systemd` or cgroup write access (including `proot -0`). Includes exponential backoff, `max_restarts` limit transitioning to `failed` (not auto-restarted on unrelated reloads), runtime TCP health checks (`health_port`), graceful `SIGTERM` cleanup of surviving grandchildren (1s grace before `SIGKILL`), 5 MiB log rotation, a basic `systemctl` shim, and **full process-tree PSS/RSS memory accounting (`MEM(TREE)`)**.
 - **Minimal Docker-free Supabase-compatible core**: `hakokeel supabase up` launches **PostgreSQL (+ `pgvector`) + PostgREST (`/rest/v1`) + Supabase Auth (`/auth/v1`) + Kong-compatible API gateway** with CSPRNG-generated HS256 keys and automatic free-port fallback.
 - **Single-port reverse proxy**: HTTP/1.1, SSE, WebSocket upgrades, and static file serving (MIME detection, traversal/dotfile/symlink-escape guards, CRLF-safe redirects).
 - **Zero-extra-port HTTPS exposure**: `hakokeel tunnel start` fetches a CA bundle and SHA-256-verified `cloudflared` even on bare images without `curl` or `ca-certificates`.
-- **Real-time TUI dashboard**: `hakokeel top` (`ui` / `dash`) displays cgroup v2 memory/CPU limits, OOM kills, throttling, services, proxy/tunnel state, and live logs (`--once` snapshot for non-TTY use).
+- **Real-time TUI dashboard & self-update**: `hakokeel top` (`ui` / `dash`) displays cgroup v2 working-set memory & reclaimable cache breakdown, CPU limits, OOM kills, throttling, services, proxy/tunnel state, and live logs (`--once` snapshot for non-TTY use). Includes a header update badge and `U` key / `hakokeel update` for SHA-256-verified atomic self-updates.
 
 ## Supabase Compatibility Scope (Important)
 
@@ -51,7 +54,7 @@ This is a **minimal subset** of Supabase, not a drop-in replacement for the full
 - You need **full production Supabase** (Storage, Realtime, Edge Functions, Studio, or `sb_publishable_*` keys).
 - You run multi-node or high-availability production clusters (use Docker / Kubernetes).
 - You need Windows or macOS support (Linux `x86_64` / `aarch64` `musl` only).
-- You require a battle-tested, long-lived project (`v0.6.2` is early-stage solo-maintained OSS).
+- You require a battle-tested, long-lived project (`v0.6.3` is early-stage solo-maintained OSS).
 
 ## Install
 
@@ -108,6 +111,12 @@ hakokeel status
 hakokeel logs my-ai -n 50
 hakokeel stop my-ai
 hakokeel rm my-ai
+
+# Check for or install the latest release (SHA-256 verified; keeps running services alive by default)
+hakokeel update --check
+hakokeel update                # atomic binary replacement only
+hakokeel update --restart      # replace and restart daemon
+# Opt out of interactive TUI update check: HAKOKEEL_NO_UPDATE_CHECK=1
 ```
 
 ## Security

@@ -3,9 +3,9 @@ use crate::config::{load_config, save_config, StatePaths};
 use crate::daemon::{ensure_daemon_running, is_daemon_running, send_request};
 use crate::doctor::{
     collect_report, format_bytes, parse_cgroup_cpu_max, parse_cgroup_memory_max,
-    parse_meminfo_total_bytes,
+    parse_cgroup_memory_stat, parse_meminfo_total_bytes,
 };
-use crate::protocol::{ProxyStatus, Request, ServiceStatus};
+use crate::protocol::{read_rss_bytes, ProxyStatus, Request, ServiceStatus};
 use crate::tunnel::TUNNEL_SERVICE_NAME;
 use anyhow::Result;
 use ratatui::backend::{CrosstermBackend, TestBackend};
@@ -31,6 +31,11 @@ pub struct MemorySample {
     pub source: &'static str,
     pub used_bytes: u64,
     pub total_bytes: u64,
+    #[allow(dead_code)]
+    pub raw_used_bytes: Option<u64>,
+    #[allow(dead_code)]
+    pub anon_bytes: Option<u64>,
+    pub cache_bytes: Option<u64>,
     pub oom_kills: Option<u64>,
 }
 
@@ -40,6 +45,9 @@ impl Default for MemorySample {
             source: "host",
             used_bytes: 0,
             total_bytes: 0,
+            raw_used_bytes: None,
+            anon_bytes: None,
+            cache_bytes: None,
             oom_kills: None,
         }
     }
@@ -115,14 +123,28 @@ impl ResourceSampler {
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        if let (Some(total), Some(used)) = (cgroup_max, cgroup_cur) {
+        if let (Some(total), Some(cur)) = (cgroup_max, cgroup_cur) {
             let oom_kills = fs::read_to_string("/sys/fs/cgroup/memory.events")
                 .ok()
                 .and_then(|s| parse_cgroup_oom_kills(&s));
+            let stat = fs::read_to_string("/sys/fs/cgroup/memory.stat")
+                .ok()
+                .map(|s| parse_cgroup_memory_stat(&s));
+            let (used_bytes, anon_bytes, cache_bytes) = match stat {
+                Some(st) => (
+                    cur.saturating_sub(st.inactive_file_bytes),
+                    Some(st.anon_bytes),
+                    Some(st.file_bytes),
+                ),
+                None => (cur, None, None),
+            };
             return MemorySample {
                 source: "cgroup",
-                used_bytes: used,
+                used_bytes,
                 total_bytes: total,
+                raw_used_bytes: Some(cur),
+                anon_bytes,
+                cache_bytes,
                 oom_kills,
             };
         }
@@ -135,7 +157,7 @@ impl ResourceSampler {
             source: "host",
             used_bytes: used,
             total_bytes: total,
-            oom_kills: None,
+            ..MemorySample::default()
         }
     }
 
@@ -294,6 +316,7 @@ pub struct TuiApp {
     pub services: Vec<ServiceStatus>,
     pub proxy: Option<ProxyStatus>,
     pub tunnel_url: Option<String>,
+    pub available_update: Option<String>,
     pub selected: usize,
     pub table_state: TableState,
     pub log_lines: Vec<String>,
@@ -303,6 +326,9 @@ pub struct TuiApp {
     pub status_msg: String,
     tunnel_busy: bool,
     tunnel_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    update_check_rx: Option<mpsc::Receiver<Option<String>>>,
+    update_busy: bool,
+    update_rx: Option<mpsc::Receiver<Result<String, String>>>,
 }
 
 impl TuiApp {
@@ -315,6 +341,7 @@ impl TuiApp {
             services: Vec::new(),
             proxy: None,
             tunnel_url: None,
+            available_update: None,
             selected: 0,
             table_state,
             log_lines: Vec::new(),
@@ -324,6 +351,9 @@ impl TuiApp {
             status_msg: "Ready".to_string(),
             tunnel_busy: false,
             tunnel_rx: None,
+            update_check_rx: None,
+            update_busy: false,
+            update_rx: None,
         }
     }
 
@@ -340,7 +370,15 @@ impl TuiApp {
         self.daemon_up = daemon_up;
         if daemon_up {
             if let Ok(resp) = send_request(paths, &Request::Status) {
-                self.services = resp.services.unwrap_or_default();
+                let mut services = resp.services.unwrap_or_default();
+                for s in &mut services {
+                    if s.state == "running" {
+                        if let Some(pid) = s.pid {
+                            s.rss_bytes = read_rss_bytes(pid).or(s.rss_bytes);
+                        }
+                    }
+                }
+                self.services = services;
                 self.proxy = resp.proxy;
             }
         } else {
@@ -379,6 +417,29 @@ impl TuiApp {
                 match res {
                     Ok(msg) => self.status_msg = msg,
                     Err(err) => self.status_msg = format!("Tunnel error: {}", err),
+                }
+            }
+        }
+
+        // Poll background update check (once at interactive startup).
+        if let Some(ref rx) = self.update_check_rx {
+            if let Ok(ver) = rx.try_recv() {
+                self.available_update = ver;
+                self.update_check_rx = None;
+            }
+        }
+
+        // Poll background self-update completion if active.
+        if let Some(ref rx) = self.update_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.update_busy = false;
+                self.update_rx = None;
+                match res {
+                    Ok(msg) => {
+                        self.available_update = None;
+                        self.status_msg = msg;
+                    }
+                    Err(err) => self.status_msg = format!("Update error: {}", err),
                 }
             }
         }
@@ -451,6 +512,18 @@ pub fn run_top(paths: &StatePaths, once: bool, interval_ms: u64) -> Result<()> {
 
     let mut sampler = ResourceSampler::new();
     let mut app = TuiApp::new(env_tag);
+    {
+        let (tx, rx) = mpsc::channel();
+        let paths_clone = paths.clone();
+        app.update_check_rx = Some(rx);
+        std::thread::spawn(move || {
+            let ver = crate::update::check_for_update(&paths_clone, false)
+                .ok()
+                .filter(|r| r.update_available)
+                .map(|r| r.latest_version);
+            let _ = tx.send(ver);
+        });
+    }
     app.refresh(paths, &mut sampler);
     std::thread::sleep(Duration::from_millis(120));
     app.refresh(paths, &mut sampler);
@@ -529,6 +602,42 @@ pub fn run_top(paths: &StatePaths, once: bool, interval_ms: u64) -> Result<()> {
                                 Err(e) => app.status_msg = format!("Reload failed: {}", e),
                             }
                             app.refresh(paths, &mut sampler);
+                        }
+                        KeyCode::Char('U') => {
+                            if app.update_busy {
+                                app.status_msg = "Update already in progress...".to_string();
+                            } else {
+                                let (tx, rx) = mpsc::channel();
+                                let paths_clone = paths.clone();
+                                app.update_busy = true;
+                                app.update_rx = Some(rx);
+                                app.status_msg =
+                                    "Checking & installing latest hakokeel release...".to_string();
+                                std::thread::spawn(move || {
+                                    let res = crate::update::perform_self_update(
+                                        &paths_clone,
+                                        None,
+                                        false,
+                                    )
+                                    .map(|o| match o {
+                                        crate::update::UpdateOutcome::AlreadyUpToDate {
+                                            version,
+                                        } => {
+                                            format!("Already up to date ({})", version)
+                                        }
+                                        crate::update::UpdateOutcome::Updated {
+                                            from, to, ..
+                                        } => {
+                                            format!(
+                                                "Updated {} -> {} (binary replaced; services untouched — reopen top)",
+                                                from, to
+                                            )
+                                        }
+                                    })
+                                    .map_err(|e| format!("{:#}", e));
+                                    let _ = tx.send(res);
+                                });
+                            }
                         }
                         KeyCode::Char('p') => {
                             match toggle_proxy(paths) {
@@ -644,7 +753,11 @@ pub fn draw_ui(frame: &mut Frame, app: &mut TuiApp) {
         return;
     }
 
-    let header_h = if app.tunnel_url.is_some() { 3 } else { 2 };
+    let header_h = if app.tunnel_url.is_some() || app.available_update.is_some() {
+        3
+    } else {
+        2
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -691,7 +804,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
         _ => Span::styled("off", Style::default().fg(Color::DarkGray)),
     };
 
-    let mut lines = vec![Line::from(vec![
+    let header_spans = vec![
         Span::styled(
             format!(" hakokeel v{} ", env!("CARGO_PKG_VERSION")),
             Style::default()
@@ -708,18 +821,35 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
         daemon_span,
         Span::raw("  proxy: "),
         proxy_span,
-    ])];
+    ];
+    let mut lines = vec![Line::from(header_spans)];
 
-    if let Some(ref url) = app.tunnel_url {
-        lines.push(Line::from(vec![
-            Span::raw(" tunnel: "),
-            Span::styled(
+    if app.tunnel_url.is_some() || app.available_update.is_some() {
+        let mut second = Vec::new();
+        if let Some(ref url) = app.tunnel_url {
+            second.push(Span::raw(" tunnel: "));
+            second.push(Span::styled(
                 url.clone(),
                 Style::default()
                     .fg(Color::Green)
                     .add_modifier(Modifier::UNDERLINED),
-            ),
-        ]));
+            ));
+        }
+        if let Some(ref ver) = app.available_update {
+            if !second.is_empty() {
+                second.push(Span::raw("   "));
+            } else {
+                second.push(Span::raw(" "));
+            }
+            second.push(Span::styled(
+                format!(" ⬆ {} (U:update) ", ver),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.push(Line::from(second));
     }
 
     let p = Paragraph::new(lines).block(
@@ -733,29 +863,37 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
 fn draw_gauges(frame: &mut Frame, area: Rect, app: &TuiApp) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(area);
 
     let mem_pct = app.mem.ratio() * 100.0;
     let mem_color = usage_color(mem_pct);
-    let mem_extra = app
+    let cache_part = app
+        .mem
+        .cache_bytes
+        .filter(|&c| c > 0)
+        .map(|c| format!(" · cache {}", short_bytes(c)))
+        .unwrap_or_default();
+    let oom_part = app
         .mem
         .oom_kills
-        .map(|o| format!(" · OOM kills: {}", o))
+        .map(|o| format!(" · OOM:{}", o))
         .unwrap_or_default();
     let mem_label = format!(
-        "{} / {} ({:.1}%){}",
+        "{} / {} ({:.1}%){}{}",
         short_bytes(app.mem.used_bytes),
         short_bytes(app.mem.total_bytes),
         mem_pct,
-        mem_extra
+        cache_part,
+        oom_part
     );
+    let mem_title = if app.mem.source == "cgroup" && app.mem.cache_bytes.is_some() {
+        " Memory (cgroup working) ".to_string()
+    } else {
+        format!(" Memory ({}) ", app.mem.source)
+    };
     let mem_gauge = Gauge::default()
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" Memory ({}) ", app.mem.source)),
-        )
+        .block(Block::default().borders(Borders::ALL).title(mem_title))
         .gauge_style(Style::default().fg(mem_color).bg(Color::DarkGray))
         .ratio(app.mem.ratio())
         .label(mem_label);
@@ -984,7 +1122,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &TuiApp) {
         Span::styled(app.status_msg.clone(), Style::default().fg(Color::White)),
     ]);
     let help_line = Line::from(Span::styled(
-        " ↑/↓:Select  s:Start  x:Stop  r:Restart  u:Up/Reload  p:Proxy  t:Tunnel  PgUp/PgDn:Logs  q:Quit",
+        " ↑/↓:Sel  s:Start  x:Stop  r:Rst  u:Up  U:Update  p:Proxy  t:Tunnel  PgUp/Dn:Logs  q:Quit",
         Style::default().fg(Color::Yellow),
     ));
     let p = Paragraph::new(vec![msg_line, help_line]);
@@ -1076,8 +1214,11 @@ oom_group_kill 0
             source: "cgroup",
             used_bytes: 25 * 1024 * 1024,
             total_bytes: 4 * 1024 * 1024 * 1024,
+            cache_bytes: Some(512 * 1024 * 1024),
             oom_kills: Some(0),
+            ..MemorySample::default()
         };
+        app.available_update = Some("v0.7.0".to_string());
         app.cpu = CpuSample {
             source: "cgroup",
             used_cores: 0.12,
@@ -1135,6 +1276,17 @@ oom_group_kill 0
         }
         let expected_header = format!("hakokeel v{}", env!("CARGO_PKG_VERSION"));
         assert!(text.contains(&expected_header), "missing header:\n{}", text);
+        assert!(text.contains("U:update"), "missing update badge:\n{}", text);
+        assert!(
+            text.contains("cgroup working"),
+            "missing working-set title:\n{}",
+            text
+        );
+        assert!(
+            text.contains("cache 512.0 MiB"),
+            "missing cache breakdown:\n{}",
+            text
+        );
         assert!(text.contains("4.00 GiB"), "missing memory quota:\n{}", text);
         assert!(text.contains("1.25 cores"), "missing cpu quota:\n{}", text);
         assert!(text.contains("demo-ai"), "missing service name:\n{}", text);

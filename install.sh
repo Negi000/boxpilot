@@ -8,4 +8,6 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 B="https://github.com/$REPO/releases/latest/download/hakokeel-linux-$A"
 curl -fsSL "$B" -o "$T/hakokeel"; curl -fsSL "$B.sha256" -o "$T/sum"
 [ "$(sha256sum "$T/hakokeel" | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$T/sum")" ] || { echo "checksum mismatch" >&2; exit 1; }
-install -m 0755 "$T/hakokeel" "$DEST/hakokeel"; echo "installed $DEST/hakokeel"
+install -m 0755 "$T/hakokeel" "$DEST/.hakokeel.tmp.$$"
+mv -f "$DEST/.hakokeel.tmp.$$" "$DEST/hakokeel"
+echo "installed $DEST/hakokeel"
