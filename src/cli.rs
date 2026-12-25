@@ -136,6 +136,16 @@ pub enum Commands {
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
     },
+    /// Open interactive real-time TUI dashboard
+    #[command(visible_aliases = ["ui", "dash"])]
+    Top {
+        /// Render a single snapshot to stdout (works without a TTY)
+        #[arg(long)]
+        once: bool,
+        /// Refresh interval in milliseconds
+        #[arg(long, default_value_t = 500)]
+        interval_ms: u64,
+    },
     /// Stop all services, proxy, and shut down the daemon
     Down,
     /// Configure automatic `boxpilot up` on login shell startup (~/.profile)
@@ -407,6 +417,9 @@ pub fn run_entrypoint() -> Result<()> {
         Commands::Fetch { url, output } => {
             fetch_to_stdout_or_file(&url, output.as_deref())?;
         }
+        Commands::Top { once, interval_ms } => {
+            crate::tui::run_top(&paths, once, interval_ms)?;
+        }
         Commands::Down => {
             if !is_daemon_running(&paths) {
                 println!("boxpilot daemon is not running");
@@ -595,104 +608,142 @@ fn handle_proxy_command(paths: &StatePaths, action: ProxyCommands) -> Result<()>
     Ok(())
 }
 
+pub(crate) fn start_tunnel(
+    paths: &StatePaths,
+    target: Option<String>,
+    token: Option<String>,
+) -> Result<String> {
+    paths.ensure_dirs()?;
+    let mut cfg = load_config(&paths.config)?;
+
+    let tunnel_target = match target {
+        Some(t) => t,
+        None => {
+            cfg.proxy.enabled = true;
+            let port = extract_listen_port(&cfg.proxy.listen)?;
+            format!("http://127.0.0.1:{}", port)
+        }
+    };
+
+    let (cloudflared_bin, cert_path) = ensure_cloudflared(paths)?;
+
+    let log_path = paths.service_log(TUNNEL_SERVICE_NAME);
+    let _ = fs::remove_file(&log_path);
+
+    let cmd_args = if let Some(ref tok) = token {
+        vec![
+            cloudflared_bin.to_string_lossy().into_owned(),
+            "tunnel".to_string(),
+            "--no-autoupdate".to_string(),
+            "--protocol".to_string(),
+            "http2".to_string(),
+            "run".to_string(),
+            "--token".to_string(),
+            tok.clone(),
+        ]
+    } else {
+        vec![
+            cloudflared_bin.to_string_lossy().into_owned(),
+            "tunnel".to_string(),
+            "--no-autoupdate".to_string(),
+            "--protocol".to_string(),
+            "http2".to_string(),
+            "--url".to_string(),
+            tunnel_target.clone(),
+        ]
+    };
+
+    let mut env = BTreeMap::new();
+    env.insert(
+        "SSL_CERT_FILE".to_string(),
+        cert_path.to_string_lossy().into_owned(),
+    );
+
+    cfg.services.insert(
+        TUNNEL_SERVICE_NAME.to_string(),
+        ServiceConfig {
+            command: build_command_string(&cmd_args),
+            cwd: None,
+            env,
+            restart: RestartPolicy::Always,
+            restart_delay_ms: 3000,
+            autostart: true,
+            health_port: None,
+        },
+    );
+    save_config(&paths.config, &cfg)?;
+
+    ensure_daemon_running(paths)?;
+    let reload = send_request(paths, &Request::Reload)?;
+    if !reload.ok {
+        anyhow::bail!("{}", reload.message);
+    }
+    let _ = send_request(
+        paths,
+        &Request::Restart {
+            name: TUNNEL_SERVICE_NAME.to_string(),
+        },
+    )?;
+
+    if token.is_some() {
+        return Ok(format!(
+            "named tunnel active (service '{}')",
+            TUNNEL_SERVICE_NAME
+        ));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Ok(log) = fs::read_to_string(&log_path) {
+            if let Some(url) = extract_trycloudflare_url(&log) {
+                return Ok(url);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    anyhow::bail!(
+        "URL not printed within 20s; check `boxpilot logs {}`",
+        TUNNEL_SERVICE_NAME
+    )
+}
+
+pub(crate) fn stop_tunnel(paths: &StatePaths) -> Result<bool> {
+    if is_daemon_running(paths) {
+        let _ = send_request(
+            paths,
+            &Request::Remove {
+                name: TUNNEL_SERVICE_NAME.to_string(),
+            },
+        )?;
+    }
+    let mut cfg = load_config(&paths.config)?;
+    let removed = cfg.services.remove(TUNNEL_SERVICE_NAME).is_some();
+    save_config(&paths.config, &cfg)?;
+    Ok(removed)
+}
+
 fn handle_tunnel_command(paths: &StatePaths, action: TunnelCommands) -> Result<()> {
     match action {
         TunnelCommands::Start { target, token } => {
-            paths.ensure_dirs()?;
-            let mut cfg = load_config(&paths.config)?;
-
-            let tunnel_target = match target {
-                Some(t) => t,
-                None => {
-                    cfg.proxy.enabled = true;
-                    let port = extract_listen_port(&cfg.proxy.listen)?;
-                    format!("http://127.0.0.1:{}", port)
-                }
-            };
-
-            let (cloudflared_bin, cert_path) = ensure_cloudflared(paths)?;
-
-            let log_path = paths.service_log(TUNNEL_SERVICE_NAME);
-            let _ = fs::remove_file(&log_path);
-
-            let cmd_args = if let Some(ref tok) = token {
-                vec![
-                    cloudflared_bin.to_string_lossy().into_owned(),
-                    "tunnel".to_string(),
-                    "--no-autoupdate".to_string(),
-                    "--protocol".to_string(),
-                    "http2".to_string(),
-                    "run".to_string(),
-                    "--token".to_string(),
-                    tok.clone(),
-                ]
-            } else {
-                vec![
-                    cloudflared_bin.to_string_lossy().into_owned(),
-                    "tunnel".to_string(),
-                    "--no-autoupdate".to_string(),
-                    "--protocol".to_string(),
-                    "http2".to_string(),
-                    "--url".to_string(),
-                    tunnel_target.clone(),
-                ]
-            };
-
-            let mut env = BTreeMap::new();
-            env.insert(
-                "SSL_CERT_FILE".to_string(),
-                cert_path.to_string_lossy().into_owned(),
-            );
-
-            cfg.services.insert(
-                TUNNEL_SERVICE_NAME.to_string(),
-                ServiceConfig {
-                    command: build_command_string(&cmd_args),
-                    cwd: None,
-                    env,
-                    restart: RestartPolicy::Always,
-                    restart_delay_ms: 3000,
-                    autostart: true,
-                    health_port: None,
-                },
-            );
-            save_config(&paths.config, &cfg)?;
-
-            ensure_daemon_running(paths)?;
-            let reload = send_request(paths, &Request::Reload)?;
-            if !reload.ok {
-                anyhow::bail!("{}", reload.message);
+            if token.is_none() {
+                eprintln!("starting Cloudflare Quick Tunnel ...");
             }
-            let _ = send_request(
-                paths,
-                &Request::Restart {
-                    name: TUNNEL_SERVICE_NAME.to_string(),
-                },
-            )?;
-
-            if token.is_some() {
-                println!("started named Cloudflare Tunnel (service '{}')", TUNNEL_SERVICE_NAME);
-                return Ok(());
-            }
-
-            eprintln!(
-                "waiting for Cloudflare Quick Tunnel URL -> {} ...",
-                tunnel_target
-            );
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while Instant::now() < deadline {
-                if let Ok(log) = fs::read_to_string(&log_path) {
-                    if let Some(url) = extract_trycloudflare_url(&log) {
-                        println!("tunnel ready: {}", url);
-                        return Ok(());
+            match start_tunnel(paths, target, token.clone()) {
+                Ok(info) => {
+                    if token.is_some() {
+                        println!("{}", info);
+                    } else {
+                        println!("tunnel ready: {}", info);
                     }
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                Err(e) => {
+                    if e.to_string().contains("URL not printed within 20s") {
+                        println!("tunnel started, but {}", e);
+                    } else {
+                        return Err(e);
+                    }
+                }
             }
-            println!(
-                "tunnel started, but URL not printed within 20s; check `boxpilot logs {}`",
-                TUNNEL_SERVICE_NAME
-            );
         }
         TunnelCommands::Status => {
             if !is_daemon_running(paths) {
@@ -718,18 +769,7 @@ fn handle_tunnel_command(paths: &StatePaths, action: TunnelCommands) -> Result<(
             }
         }
         TunnelCommands::Stop => {
-            if is_daemon_running(paths) {
-                let _ = send_request(
-                    paths,
-                    &Request::Remove {
-                        name: TUNNEL_SERVICE_NAME.to_string(),
-                    },
-                )?;
-            }
-            let mut cfg = load_config(&paths.config)?;
-            let removed = cfg.services.remove(TUNNEL_SERVICE_NAME).is_some();
-            save_config(&paths.config, &cfg)?;
-            if removed {
+            if stop_tunnel(paths)? {
                 println!("stopped and removed '{}'", TUNNEL_SERVICE_NAME);
             } else {
                 println!("tunnel was not configured");
@@ -739,7 +779,7 @@ fn handle_tunnel_command(paths: &StatePaths, action: TunnelCommands) -> Result<(
     Ok(())
 }
 
-fn read_active_tunnel_url(paths: &StatePaths, services: &[ServiceStatus]) -> Option<String> {
+pub(crate) fn read_active_tunnel_url(paths: &StatePaths, services: &[ServiceStatus]) -> Option<String> {
     let running = services
         .iter()
         .any(|s| s.name == TUNNEL_SERVICE_NAME && s.state == "running");
@@ -989,7 +1029,7 @@ fn print_status_table(
     }
 }
 
-fn format_uptime(secs: u64) -> String {
+pub(crate) fn format_uptime(secs: u64) -> String {
     if secs < 60 {
         format!("{}s", secs)
     } else if secs < 3600 {

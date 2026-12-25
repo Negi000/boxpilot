@@ -4,6 +4,7 @@ mod daemon;
 mod doctor;
 mod protocol;
 mod proxy;
+mod tui;
 mod tunnel;
 
 use anyhow::Result;

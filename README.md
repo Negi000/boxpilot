@@ -1,13 +1,14 @@
 # boxpilot
 
-`systemd` や `Docker` が使えない制限付きLinuxサンドボックス（Altare 等）から、通常の軽量VPSまで幅広く動く、Rust製の超軽量・単一バイナリの非特権プロセスマネージャ＆内蔵リバースプロキシです。
+`systemd` や `Docker` が使えない制限付きLinuxサンドボックス（Altare 等）から、通常の軽量VPSまで幅広く動く、Rust製の超軽量・単一バイナリの非特権プロセスマネージャ＆内蔵リバースプロキシ＆TUIダッシュボードです。
 
 ## 特徴
-- **単一バイナリ（静的リンク `musl`）**: 依存ライブラリゼロ、置くだけで動作（`v0.3.0`: 約 `3.3 MB`・TLSスタック内蔵）。
+- **単一バイナリ（静的リンク `musl`）**: 依存ライブラリゼロ、置くだけで動作（`v0.4.0`: 約 `3.5 MB`・TLSスタック＆TUI内蔵）。
 - **非特権・非PID 1対応**: `systemd` や `cgroups` の操作権限がない `proot` 擬似root環境でも常駐・自動再起動・子孫プロセス清掃を実現。
 - **超低メモリ**: デーモン＋リバースプロキシ常駐メモリは Altare 実機計測で約 `2.6 MiB`。
 - **単一ポート内蔵リバースプロキシ**: HTTP/1.1・SSEストリーミング・WebSocket Upgrade・静的ファイルストリーミング（`.wasm` 等のMIME自動判定＋パストラバーサル防止）を1ポートに集約。
 - **追加ポートゼロでHTTPS公開**: `boxpilot tunnel start` で、素のコンテナ（`curl` / `ca-certificates` 無し）からでも自動でCAバンドル＆`cloudflared`を取得し、公開HTTPS URL（`trycloudflare.com` または独自ドメイン `--token`）を発行。
+- **リアルタイム TUI ダッシュボード**: `boxpilot top`（`ui` / `dash`）で cgroup v2 実メモリ・CPU上限・OOM kill・スロットル回数、サービス状態、プロキシ／トンネル情報、ライブカラーログを1画面で監視・操作（非TTYやAIエージェント向けの `--once` スナップショットにも対応）。
 - **`systemctl` 互換シム**: 既存スクリプトやAIエージェントが叩く `systemctl start/stop/restart/status/is-active/daemon-reload` を安全に肩代わり。
 
 ## 使い方
@@ -16,6 +17,10 @@
 # 環境診断（OS / cgroup上限 / proot・Landlock等の機能 / 待ち受けポート）
 boxpilot doctor
 boxpilot doctor --json
+
+# リアルタイム TUI ダッシュボード（SSH接続時は ssh -t で起動）
+boxpilot top        # 別名: boxpilot ui / boxpilot dash
+boxpilot top --once # 非TTY向け1回出力スナップショット
 
 # サービスを登録して常駐起動（SSH切断後も継続、クラッシュ時は自動再起動）
 boxpilot run my-ai --health-port 19001 --wait-ready -- ./start-ai.sh
@@ -45,9 +50,17 @@ boxpilot autostart --enable
 boxpilot install-shims
 ```
 
+### TUI キー操作（`boxpilot top`）
+- `↑` / `↓` (`j` / `k`): サービス選択
+- `s`: 起動 / `x`: 停止 / `r`: 再起動 / `u`: デーモン起動・設定リロード
+- `p`: リバースプロキシ ON/OFF 切替
+- `t`: Cloudflare Quick Tunnel 開始/停止（バックグラウンド実行）
+- `PgUp` / `PgDn` (`g` / `G`): ログスクロール（`G` で最新行へ追従復帰）
+- `q` / `Esc` / `Ctrl+C`: 終了
+
 ## ロードマップ
 
 - **Phase 1（完了）**: 環境診断 (`boxpilot doctor`) & Altare実機テスト基盤
 - **Phase 2（完了）**: 非特権プロセスマネージャ（`up` / `down` / `run` / `status` / `logs` / `autostart`、自動再起動、プロセスグループ清掃、`systemctl` 互換シム）
 - **Phase 3（完了）**: 単一ポート内蔵リバースプロキシ（HTTP / SSE / WebSocket / 静的ストリーミング）＋追加ポートゼロ HTTPS トンネル連携＋内蔵HTTPSダウンローダ (`fetch`)
-- **Phase 4（次）**: TUIダッシュボード（cgroup実メモリ・CPU監視＋サービス操作＋リアルタイムログ閲覧）
+- **Phase 4（完了）**: リアルタイム TUI ダッシュボード（`boxpilot top` / `ui` / `--once`、cgroup v2 実メモリ・CPU・OOM/スロットル監視、ライブカラーログ、単一キー操作）
