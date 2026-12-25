@@ -125,7 +125,7 @@ pub fn collect_report() -> SystemReport {
 
 pub fn format_report(r: &SystemReport) -> String {
     let mut out = String::new();
-    out.push_str("=== boxpilot doctor ===\n");
+    out.push_str("=== hakokeel doctor ===\n");
     out.push_str(&format!(
         "OS        : {}\n",
         r.os_pretty_name.as_deref().unwrap_or("unknown")
@@ -420,7 +420,7 @@ mod tests {
     #[test]
     fn test_parse_proc_status() {
         let sample = "\
-Name:\tboxpilot
+Name:\thakokeel
 TracerPid:\t14
 CapInh:\t0000000000000000
 CapEff:\t0000000000000000
@@ -448,6 +448,6 @@ CapEff:\t0000000000000000
         assert!(!report.sysname.is_empty());
         assert!(!report.arch.is_empty());
         let formatted = format_report(&report);
-        assert!(formatted.contains("=== boxpilot doctor ==="));
+        assert!(formatted.contains("=== hakokeel doctor ==="));
     }
 }

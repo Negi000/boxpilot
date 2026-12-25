@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const TUNNEL_SERVICE_NAME: &str = "boxpilot-tunnel";
+pub const TUNNEL_SERVICE_NAME: &str = "hakokeel-tunnel";
 const CACERT_URL: &str = "https://curl.se/ca/cacert.pem";
 
 pub const CLOUDFLARED_VERSION: &str = "2026.12.2";

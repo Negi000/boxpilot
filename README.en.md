@@ -1,24 +1,25 @@
-# boxpilot
+# hakokeel
 
-[![ci](https://github.com/Negi000/boxpilot/actions/workflows/ci.yml/badge.svg)](https://github.com/Negi000/boxpilot/actions/workflows/ci.yml)
-[![release](https://img.shields.io/github/v/release/Negi000/boxpilot)](https://github.com/Negi000/boxpilot/releases)
+[![ci](https://github.com/Negi000/hakokeel/actions/workflows/ci.yml/badge.svg)](https://github.com/Negi000/hakokeel/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/Negi000/hakokeel)](https://github.com/Negi000/hakokeel/releases)
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
 English | [日本語](README.md)
 
 **No Docker. No systemd. One 3.7 MB Rust binary for rootless supervision, HTTPS exposure, and a minimal Docker-free Supabase-compatible core.**
 
-An **early-stage (`v0.6.1`)** tool built for personal projects, restricted Linux sandboxes (Altare, Pterodactyl panels, `proot -0` containers), and small VPS instances.
+An **early-stage (`v0.6.2`)** tool built for personal projects, restricted Linux sandboxes (Altare, Pterodactyl panels, `proot -0` containers), and small VPS instances.
+Named from **`hako` (箱 / box) + `keel`** — the backbone that keeps a small box steady (formerly `boxpilot`).
 
-![boxpilot TUI demo](docs/demo.svg)
+![hakokeel TUI demo](docs/demo.svg)
 
 ## Key Features
-- **Single static binary (`musl`)**: Zero runtime dependencies (`v0.6.1`: ~`3.7 MB` on `x86_64`). Keeps `panic = "unwind"` in release builds so a panic in one task cannot abort the supervisor daemon.
+- **Single static binary (`musl`)**: Zero runtime dependencies (`v0.6.2`: ~`3.7 MB` on `x86_64`). Keeps `panic = "unwind"` in release builds so a panic in one task cannot abort the supervisor daemon.
 - **Resilient rootless supervisor**: Works without `systemd` or cgroup write access (including `proot -0`). Includes exponential backoff, `max_restarts` limit transitioning to `failed` (not auto-restarted on unrelated reloads), runtime TCP health checks (`health_port`), graceful `SIGTERM` cleanup of surviving grandchildren (1s grace before `SIGKILL`), 5 MiB log rotation, and a basic `systemctl` shim.
-- **Minimal Docker-free Supabase-compatible core**: `boxpilot supabase up` launches **PostgreSQL (+ `pgvector`) + PostgREST (`/rest/v1`) + Supabase Auth (`/auth/v1`) + Kong-compatible API gateway** with CSPRNG-generated HS256 keys and automatic free-port fallback.
+- **Minimal Docker-free Supabase-compatible core**: `hakokeel supabase up` launches **PostgreSQL (+ `pgvector`) + PostgREST (`/rest/v1`) + Supabase Auth (`/auth/v1`) + Kong-compatible API gateway** with CSPRNG-generated HS256 keys and automatic free-port fallback.
 - **Single-port reverse proxy**: HTTP/1.1, SSE, WebSocket upgrades, and static file serving (MIME detection, traversal/dotfile/symlink-escape guards, CRLF-safe redirects).
-- **Zero-extra-port HTTPS exposure**: `boxpilot tunnel start` fetches a CA bundle and SHA-256-verified `cloudflared` even on bare images without `curl` or `ca-certificates`.
-- **Real-time TUI dashboard**: `boxpilot top` (`ui` / `dash`) displays cgroup v2 memory/CPU limits, OOM kills, throttling, services, proxy/tunnel state, and live logs (`--once` snapshot for non-TTY use).
+- **Zero-extra-port HTTPS exposure**: `hakokeel tunnel start` fetches a CA bundle and SHA-256-verified `cloudflared` even on bare images without `curl` or `ca-certificates`.
+- **Real-time TUI dashboard**: `hakokeel top` (`ui` / `dash`) displays cgroup v2 memory/CPU limits, OOM kills, throttling, services, proxy/tunnel state, and live logs (`--once` snapshot for non-TTY use).
 
 ## Supabase Compatibility Scope (Important)
 
@@ -34,29 +35,29 @@ This is a **minimal subset** of Supabase, not a drop-in replacement for the full
 | Storage | ❌ | Not supported |
 | Realtime | ❌ | Not supported |
 | Edge Functions | ❌ | Not supported |
-| Studio (web UI) | ❌ | Not supported (use `boxpilot supabase sql`) |
+| Studio (web UI) | ❌ | Not supported (use `hakokeel supabase sql`) |
 
 ## Comparison
 
 | Tool | No systemd | No Docker | Built-in Proxy / Tunnel | Supabase-compat core | Best fit |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **boxpilot** | ✅ | ✅ | ✅ | ✅ (minimal) | All-in-one supervision in restricted sandboxes & small VPSes |
+| **hakokeel** | ✅ | ✅ | ✅ | ✅ (minimal) | All-in-one supervision in restricted sandboxes & small VPSes |
 | `systemd` | ❌ | ✅ | ❌ | ❌ | Standard Linux host service management |
 | `supervisord` / `pm2` | ✅ | ✅ | ❌ | ❌ | Process supervision only |
 | Docker Compose + official Supabase | — | ❌ | △ | ✅ (full) | Production / full Supabase feature set |
 | PocketBase | ✅ | ✅ | ❌ (built-in TLS) | ❌ (custom SQLite API) | Lightweight single-binary BaaS |
 
-## When NOT to use boxpilot
+## When NOT to use hakokeel
 - You need **full production Supabase** (Storage, Realtime, Edge Functions, Studio, or `sb_publishable_*` keys).
 - You run multi-node or high-availability production clusters (use Docker / Kubernetes).
 - You need Windows or macOS support (Linux `x86_64` / `aarch64` `musl` only).
-- You require a battle-tested, long-lived project (`v0.6.1` is early-stage solo-maintained OSS).
+- You require a battle-tested, long-lived project (`v0.6.2` is early-stage solo-maintained OSS).
 
 ## Install
 
 ```bash
 # Prebuilt binary with SHA-256 verification (x86_64 / aarch64 Linux musl)
-curl -fsSL https://raw.githubusercontent.com/Negi000/boxpilot/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Negi000/hakokeel/main/install.sh | sh
 ```
 
 Or build from source:
@@ -69,44 +70,44 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 ```bash
 # Diagnose OS, cgroup limits, proot/Landlock support, and listening ports
-boxpilot doctor
+hakokeel doctor
 
 # Launch minimal Docker-free Supabase-compatible core
 # (Debian/Ubuntu auto-installs PostgreSQL; Alpine/Fedora/Rocky require pre-installing postgresql first)
-boxpilot supabase up
+hakokeel supabase up
 # For dev/demo signup without SMTP:
-# BOXPILOT_AUTOCONFIRM=1 boxpilot supabase up
-boxpilot supabase status
-boxpilot supabase keys --env
-boxpilot supabase sql "CREATE TABLE public.scores (id serial PRIMARY KEY, player text, score int);"
-boxpilot supabase down           # keeps data and keys (--purge deletes everything)
+# HAKOKEEL_AUTOCONFIRM=1 hakokeel supabase up
+hakokeel supabase status
+hakokeel supabase keys --env
+hakokeel supabase sql "CREATE TABLE public.scores (id serial PRIMARY KEY, player text, score int);"
+hakokeel supabase down           # keeps data and keys (--purge deletes everything)
 
 # Real-time TUI dashboard (use ssh -t over SSH)
-boxpilot top
-boxpilot top --once
+hakokeel top
+hakokeel top --once
 
 # Supervise a service (defaults: max_restarts=10, runtime health check every 10s)
-boxpilot run my-ai --health-port 19001 --max-restarts 10 --health-check-interval-secs 10 --wait-ready -- ./start-ai.sh
+hakokeel run my-ai --health-port 19001 --max-restarts 10 --health-check-interval-secs 10 --wait-ready -- ./start-ai.sh
 
 # Single-port reverse proxy (binds 127.0.0.1:18080 by default)
-boxpilot proxy route /game --static-dir ./dist-game
-boxpilot proxy route /ai --upstream 127.0.0.1:19001
-boxpilot proxy status
+hakokeel proxy route /game --static-dir ./dist-game
+hakokeel proxy route /ai --upstream 127.0.0.1:19001
+hakokeel proxy status
 
 # Expose via Cloudflare Tunnel
-boxpilot tunnel start
-# or: boxpilot tunnel start --token <CLOUDFLARE_TUNNEL_TOKEN>
-boxpilot tunnel status
-boxpilot tunnel stop
+hakokeel tunnel start
+# or: hakokeel tunnel start --token <CLOUDFLARE_TUNNEL_TOKEN>
+hakokeel tunnel status
+hakokeel tunnel stop
 
 # Built-in HTTP/HTTPS client (no curl/wget/ca-certificates required)
-boxpilot fetch https://example.com -o index.html
+hakokeel fetch https://example.com -o index.html
 
 # Inspect / manage services
-boxpilot status
-boxpilot logs my-ai -n 50
-boxpilot stop my-ai
-boxpilot rm my-ai
+hakokeel status
+hakokeel logs my-ai -n 50
+hakokeel stop my-ai
+hakokeel rm my-ai
 ```
 
 ## Security

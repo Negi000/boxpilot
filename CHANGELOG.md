@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.2 — project renamed to hakokeel
+- Renamed crate, binary, GitHub repository, config directory (`~/.hakokeel`), config/socket filenames (`hakokeel.toml`, `hakokeel.sock`), health endpoint (`/__hakokeel/health`), PG paths (`/var/lib/hakokeel`, `/tmp/hakokeel-pg*`), tunnel service (`hakokeel-tunnel`), and env vars (`HAKOKEEL_*`) from `boxpilot` to `hakokeel`.
+- Upgrade compatibility: `install-shims` cleanly replaces a legacy `/usr/local/bin/systemctl -> boxpilot` symlink, and `autostart` strips legacy `# >>> boxpilot autostart >>>` blocks from `~/.profile`.
+
 ## 0.6.1 — supervisor resilience & honest scope
 - Daemon survival: restored `panic = "unwind"` in release builds so a task panic cannot abort the supervisor daemon; eliminated all non-test `.unwrap()` / `.expect()` calls across `src/*.rs` (including CRLF-safe `redirect_response`).
 - Supervisor resilience: added exponential backoff (`max_restart_delay_ms`), `max_restarts` limit transitioning to `failed` state (not auto-started by unrelated reloads; `--max-restarts` CLI flag), `stable_window_secs` reset, runtime TCP health-port monitoring (`--health-check-interval-secs`), and `failed` reporting in TUI and `systemctl` shim.

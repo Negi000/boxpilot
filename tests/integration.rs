@@ -16,12 +16,12 @@ fn temp_home(label: &str) -> PathBuf {
 
 #[test]
 fn test_supervisor_lifecycle_crash_recovery_and_systemctl_shim() {
-    let bin = env!("CARGO_BIN_EXE_boxpilot");
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
     let home = temp_home("life");
 
     // Start a worker that prints heartbeats forever.
     let out = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args([
             "run",
             "test-worker",
@@ -43,7 +43,7 @@ fn test_supervisor_lifecycle_crash_recovery_and_systemctl_shim() {
     std::thread::sleep(Duration::from_millis(1200));
 
     let status_out = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["status", "--json"])
         .output()
         .unwrap();
@@ -57,7 +57,7 @@ fn test_supervisor_lifecycle_crash_recovery_and_systemctl_shim() {
 
     // Verify logs captured stdout.
     let logs_out = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["logs", "test-worker", "-n", "10"])
         .output()
         .unwrap();
@@ -75,7 +75,7 @@ fn test_supervisor_lifecycle_crash_recovery_and_systemctl_shim() {
     std::thread::sleep(Duration::from_millis(3200));
 
     let status_after = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["status", "--json"])
         .output()
         .unwrap();
@@ -90,7 +90,7 @@ fn test_supervisor_lifecycle_crash_recovery_and_systemctl_shim() {
     let shim = home.join("systemctl");
     symlink(bin, &shim).unwrap();
     let sc_out = Command::new(&shim)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["is-active", "test-worker.service"])
         .output()
         .unwrap();
@@ -98,7 +98,7 @@ fn test_supervisor_lifecycle_crash_recovery_and_systemctl_shim() {
     assert_eq!(String::from_utf8_lossy(&sc_out.stdout).trim(), "active");
 
     let sc_status = Command::new(&shim)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["status", "test-worker"])
         .output()
         .unwrap();
@@ -107,7 +107,7 @@ fn test_supervisor_lifecycle_crash_recovery_and_systemctl_shim() {
 
     // Clean shutdown.
     let down_out = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["down"])
         .output()
         .unwrap();
@@ -117,7 +117,7 @@ fn test_supervisor_lifecycle_crash_recovery_and_systemctl_shim() {
 
 #[test]
 fn test_crash_loop_backoff_hits_failed_and_recovers_on_manual_start() {
-    let bin = env!("CARGO_BIN_EXE_boxpilot");
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
     let home = temp_home("backoff");
     let cfg = r#"
 [proxy]
@@ -131,10 +131,10 @@ max_restart_delay_ms = 200
 max_restarts = 3
 autostart = true
 "#;
-    fs::write(home.join("boxpilot.toml"), cfg).unwrap();
+    fs::write(home.join("hakokeel.toml"), cfg).unwrap();
 
     let up = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["up"])
         .output()
         .unwrap();
@@ -150,7 +150,7 @@ autostart = true
     for _ in 0..40 {
         std::thread::sleep(Duration::from_millis(150));
         let st = Command::new(bin)
-            .env("BOXPILOT_HOME", &home)
+            .env("HAKOKEEL_HOME", &home)
             .args(["status", "--json"])
             .output()
             .unwrap();
@@ -167,7 +167,7 @@ autostart = true
     // Wait longer to confirm daemon does NOT keep restarting a failed service.
     std::thread::sleep(Duration::from_millis(600));
     let st_later = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["status", "--json"])
         .output()
         .unwrap();
@@ -179,7 +179,7 @@ autostart = true
     let shim = home.join("systemctl");
     symlink(bin, &shim).unwrap();
     let sc = Command::new(&shim)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["is-active", "flaky"])
         .output()
         .unwrap();
@@ -188,16 +188,16 @@ autostart = true
 
     // Fix the service, reload (should NOT auto-start a failed service), then start manually.
     let fixed_cfg = cfg.replace("exit 1", "sleep 30");
-    fs::write(home.join("boxpilot.toml"), fixed_cfg).unwrap();
+    fs::write(home.join("hakokeel.toml"), fixed_cfg).unwrap();
     let up2 = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["up"])
         .output()
         .unwrap();
     assert!(up2.status.success());
 
     let st_after_reload = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["status", "--json"])
         .output()
         .unwrap();
@@ -208,14 +208,14 @@ autostart = true
     );
 
     let start_out = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["start", "flaky"])
         .output()
         .unwrap();
     assert!(start_out.status.success());
     std::thread::sleep(Duration::from_millis(300));
     let st_fixed = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["status", "--json"])
         .output()
         .unwrap();
@@ -224,7 +224,7 @@ autostart = true
     assert!(svcs_fixed[0]["pid"].as_u64().unwrap() > 0);
 
     let _ = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["down"])
         .output();
     let _ = fs::remove_dir_all(&home);
@@ -232,7 +232,7 @@ autostart = true
 
 #[test]
 fn test_runtime_health_port_restarts_unhealthy_service() {
-    let bin = env!("CARGO_BIN_EXE_boxpilot");
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
     let home = temp_home("health");
     let marker = home.join("seen");
     let script = home.join("srv.py");
@@ -290,10 +290,10 @@ autostart = true
         script.display(),
         port
     );
-    fs::write(home.join("boxpilot.toml"), cfg).unwrap();
+    fs::write(home.join("hakokeel.toml"), cfg).unwrap();
 
     let up = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["up"])
         .output()
         .unwrap();
@@ -301,7 +301,7 @@ autostart = true
 
     std::thread::sleep(Duration::from_millis(500));
     let st1 = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["status", "--json"])
         .output()
         .unwrap();
@@ -312,7 +312,7 @@ autostart = true
     for _ in 0..40 {
         std::thread::sleep(Duration::from_millis(300));
         let st = Command::new(bin)
-            .env("BOXPILOT_HOME", &home)
+            .env("HAKOKEEL_HOME", &home)
             .args(["status", "--json"])
             .output()
             .unwrap();
@@ -337,7 +337,7 @@ autostart = true
     );
 
     let _ = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["down"])
         .output();
     let _ = fs::remove_dir_all(&home);
@@ -345,7 +345,7 @@ autostart = true
 
 #[test]
 fn test_graceful_grandchild_sigterm_on_parent_exit() {
-    let bin = env!("CARGO_BIN_EXE_boxpilot");
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
     let home = temp_home("grandchild");
     let marker = home.join("caught.txt");
 
@@ -354,7 +354,7 @@ fn test_graceful_grandchild_sigterm_on_parent_exit() {
         marker.display()
     );
     let out = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args([
             "run",
             "parent-exit",
@@ -389,7 +389,7 @@ fn test_graceful_grandchild_sigterm_on_parent_exit() {
     );
 
     let _ = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["down"])
         .output();
     let _ = fs::remove_dir_all(&home);

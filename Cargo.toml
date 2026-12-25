@@ -1,8 +1,8 @@
 [package]
-name = "boxpilot"
-version = "0.6.1"
+name = "hakokeel"
+version = "0.6.2"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/Negi000/boxpilot"
+repository = "https://github.com/Negi000/hakokeel"
 readme = "README.md"
 edition = "2021"
 description = "Rootless process supervisor, single-port reverse proxy, TUI, and Docker-free Supabase stack for restricted Linux sandboxes and VPS"

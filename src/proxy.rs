@@ -201,7 +201,7 @@ async fn handle_request(
 ) -> Response<ProxyBody> {
     let path = req.uri().path().to_string();
 
-    if path == "/__boxpilot/health" {
+    if path == "/__hakokeel/health" {
         return json_response(StatusCode::OK, r#"{"ok":true}"#);
     }
 
@@ -214,7 +214,7 @@ async fn handle_request(
             }
             return text_response(
                 StatusCode::NOT_FOUND,
-                format!("boxpilot proxy: no route matched '{}'\n", path),
+                format!("hakokeel proxy: no route matched '{}'\n", path),
             );
         }
     };
@@ -283,7 +283,7 @@ async fn handle_request(
         text_response(
             StatusCode::BAD_GATEWAY,
             format!(
-                "boxpilot proxy: route '{}' has neither upstream nor static_dir\n",
+                "hakokeel proxy: route '{}' has neither upstream nor static_dir\n",
                 prefix
             ),
         )
@@ -514,7 +514,7 @@ async fn proxy_upstream(
             Err(e) => {
                 return text_response(
                     StatusCode::BAD_GATEWAY,
-                    format!("boxpilot proxy: upstream {} unreachable: {}\n", upstream, e),
+                    format!("hakokeel proxy: upstream {} unreachable: {}\n", upstream, e),
                 );
             }
         };
@@ -526,7 +526,7 @@ async fn proxy_upstream(
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 format!(
-                    "boxpilot proxy: handshake failed with {}: {}\n",
+                    "hakokeel proxy: handshake failed with {}: {}\n",
                     upstream, e
                 ),
             );
@@ -562,7 +562,7 @@ async fn proxy_upstream(
             Err(e) => {
                 return text_response(
                     StatusCode::BAD_GATEWAY,
-                    format!("boxpilot proxy: upstream upgrade failed: {}\n", e),
+                    format!("hakokeel proxy: upstream upgrade failed: {}\n", e),
                 );
             }
         };
@@ -600,7 +600,7 @@ async fn proxy_upstream(
                 drop(res);
                 text_response(
                     StatusCode::BAD_GATEWAY,
-                    "boxpilot proxy: unexpected upgrade from upstream\n",
+                    "hakokeel proxy: unexpected upgrade from upstream\n",
                 )
             }
             Ok(res) => {
@@ -610,7 +610,7 @@ async fn proxy_upstream(
             }
             Err(e) => text_response(
                 StatusCode::BAD_GATEWAY,
-                format!("boxpilot proxy: upstream error from {}: {}\n", upstream, e),
+                format!("hakokeel proxy: upstream error from {}: {}\n", upstream, e),
             ),
         }
     }
@@ -848,7 +848,7 @@ pub fn mime_type_for_path(path: &Path) -> &'static str {
 fn render_portal_html(routes: &BTreeMap<String, RouteConfig>) -> String {
     let mut items = String::new();
     if routes.is_empty() {
-        items.push_str("<p class=\"empty\">No routes mounted yet. Use <code>boxpilot proxy route /game --static-dir ...</code> or <code>boxpilot supabase up</code>.</p>");
+        items.push_str("<p class=\"empty\">No routes mounted yet. Use <code>hakokeel proxy route /game --static-dir ...</code> or <code>hakokeel supabase up</code>.</p>");
     } else {
         items.push_str("<ul>");
         for (prefix, cfg) in routes {
@@ -880,7 +880,7 @@ fn render_portal_html(routes: &BTreeMap<String, RouteConfig>) -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>boxpilot proxy</title>
+<title>hakokeel proxy</title>
 <style>
   :root {{ color-scheme: dark; }}
   body {{ margin: 0; font-family: ui-sans-serif, system-ui, sans-serif; background: #0d1117; color: #e6edf3; display: flex; min-height: 100vh; align-items: center; justify-content: center; padding: 24px; }}
@@ -898,7 +898,7 @@ fn render_portal_html(routes: &BTreeMap<String, RouteConfig>) -> String {
 </head>
 <body>
   <div class="card">
-    <h1>boxpilot proxy</h1>
+    <h1>hakokeel proxy</h1>
     <p class="sub">Single-port gateway · v{}</p>
     {}
   </div>
@@ -1060,7 +1060,7 @@ mod tests {
             PathBuf::from("/tmp/game/my file.js")
         );
         assert_eq!(
-            resolve_static_path(root, "/game/../boxpilot.toml", "/game").unwrap_err(),
+            resolve_static_path(root, "/game/../hakokeel.toml", "/game").unwrap_err(),
             StatusCode::FORBIDDEN
         );
         assert_eq!(

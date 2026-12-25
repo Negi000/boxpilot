@@ -130,7 +130,7 @@ pub fn ensure_daemon_running(paths: &StatePaths) -> Result<()> {
     // Remove stale socket if present
     let _ = fs::remove_file(&paths.sock);
 
-    let exe = std::env::current_exe().context("failed to determine boxpilot executable path")?;
+    let exe = std::env::current_exe().context("failed to determine hakokeel executable path")?;
     let log_file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -144,7 +144,7 @@ pub fn ensure_daemon_running(paths: &StatePaths) -> Result<()> {
 
     let mut cmd = StdCommand::new(exe);
     cmd.arg("daemon-run")
-        .env("BOXPILOT_HOME", &paths.home)
+        .env("HAKOKEEL_HOME", &paths.home)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
@@ -156,7 +156,7 @@ pub fn ensure_daemon_running(paths: &StatePaths) -> Result<()> {
         });
     }
 
-    let _child = cmd.spawn().context("failed to spawn boxpilot daemon")?;
+    let _child = cmd.spawn().context("failed to spawn hakokeel daemon")?;
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
@@ -167,7 +167,7 @@ pub fn ensure_daemon_running(paths: &StatePaths) -> Result<()> {
     }
 
     anyhow::bail!(
-        "timed out waiting for boxpilot daemon to start; check {}",
+        "timed out waiting for hakokeel daemon to start; check {}",
         paths.daemon_log.display()
     );
 }
@@ -186,7 +186,7 @@ async fn daemon_main(paths: StatePaths) -> Result<()> {
     // Best-effort subreaper so orphan grandchild processes stay attached to daemon.
     let subreaper_ok = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0 };
     eprintln!(
-        "[{}] boxpilot daemon starting (pid={}, home={}, subreaper={})",
+        "[{}] hakokeel daemon starting (pid={}, home={}, subreaper={})",
         utc_timestamp_now(),
         std::process::id(),
         paths.home.display(),
@@ -267,7 +267,7 @@ async fn daemon_main(paths: StatePaths) -> Result<()> {
     stop_all_services(&state).await;
     let _ = fs::remove_file(&paths.sock);
     let _ = fs::remove_file(&paths.daemon_pid);
-    eprintln!("[{}] boxpilot daemon stopped", utc_timestamp_now());
+    eprintln!("[{}] hakokeel daemon stopped", utc_timestamp_now());
     Ok(())
 }
 

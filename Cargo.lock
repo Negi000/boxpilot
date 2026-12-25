@@ -83,30 +83,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "boxpilot"
-version = "0.6.1"
-dependencies = [
- "anyhow",
- "base64",
- "bytes",
- "clap",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "lzma-rs",
- "ratatui",
- "ring",
- "serde",
- "serde_json",
- "tar",
- "tokio",
- "toml",
- "ureq",
-]
-
-[[package]]
 name = "byteorder"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -362,6 +338,30 @@ dependencies = [
  "cfg-if",
  "libc",
  "wasi",
+]
+
+[[package]]
+name = "hakokeel"
+version = "0.6.2"
+dependencies = [
+ "anyhow",
+ "base64",
+ "bytes",
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "lzma-rs",
+ "ratatui",
+ "ring",
+ "serde",
+ "serde_json",
+ "tar",
+ "tokio",
+ "toml",
+ "ureq",
 ]
 
 [[package]]

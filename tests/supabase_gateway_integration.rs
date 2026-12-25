@@ -65,7 +65,7 @@ fn spawn_echo_auth_upstream() -> (u16, thread::JoinHandle<()>) {
 
 #[test]
 fn test_supabase_gateway_cors_apikey_and_bearer_injection() {
-    let bin = env!("CARGO_BIN_EXE_boxpilot");
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
     let home = temp_home("e2e");
     let (upstream_port, upstream_thread) = spawn_echo_auth_upstream();
     let proxy_port = free_port();
@@ -93,10 +93,10 @@ supabase_apikey_auth = true
         addr = proxy_addr,
         up = upstream_port
     );
-    fs::write(home.join("boxpilot.toml"), toml_cfg).unwrap();
+    fs::write(home.join("hakokeel.toml"), toml_cfg).unwrap();
 
     let up = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["up"])
         .output()
         .unwrap();
@@ -171,7 +171,7 @@ supabase_apikey_auth = true
     let _ = upstream_thread.join();
 
     let down = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["down"])
         .output()
         .unwrap();

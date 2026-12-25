@@ -63,15 +63,15 @@ impl PgLayout {
         let is_root = unsafe { libc::geteuid() == 0 };
         if is_root {
             Self {
-                pgdata: PathBuf::from("/var/lib/boxpilot/supabase/pgdata"),
-                sock_dir: PathBuf::from("/tmp/boxpilot-pg"),
+                pgdata: PathBuf::from("/var/lib/hakokeel/supabase/pgdata"),
+                sock_dir: PathBuf::from("/tmp/hakokeel-pg"),
                 as_postgres_user: true,
             }
         } else {
             let uid = unsafe { libc::geteuid() };
             Self {
                 pgdata: paths.supabase_dir.join("pgdata"),
-                sock_dir: PathBuf::from(format!("/tmp/boxpilot-pg-{}", uid)),
+                sock_dir: PathBuf::from(format!("/tmp/hakokeel-pg-{}", uid)),
                 as_postgres_user: false,
             }
         }
@@ -141,10 +141,10 @@ fn auth_download_url() -> Result<String> {
 }
 
 /// Email auto-confirm is OFF by default (no SMTP => users cannot confirm).
-/// Opt in with `BOXPILOT_AUTOCONFIRM=1 boxpilot supabase up` for dev/demo use.
+/// Opt in with `HAKOKEEL_AUTOCONFIRM=1 hakokeel supabase up` for dev/demo use.
 fn autoconfirm_enabled() -> bool {
     matches!(
-        std::env::var("BOXPILOT_AUTOCONFIRM").as_deref(),
+        std::env::var("HAKOKEEL_AUTOCONFIRM").as_deref(),
         Ok("1") | Ok("true")
     )
 }
@@ -662,7 +662,7 @@ fn init_pg_cluster_if_needed(
     let conf_path = layout.pgdata.join("postgresql.conf");
     let mut conf = fs::read_to_string(&conf_path).unwrap_or_default();
     let block = format!(
-        "\n# >>> boxpilot supabase tuning >>>\n\
+        "\n# >>> hakokeel supabase tuning >>>\n\
 listen_addresses = '127.0.0.1'\n\
 port = {port}\n\
 unix_socket_directories = '{sock}'\n\
@@ -671,7 +671,7 @@ dynamic_shared_memory_type = mmap\n\
 max_connections = 40\n\
 work_mem = 4MB\n\
 maintenance_work_mem = 32MB\n\
-# <<< boxpilot supabase tuning <<<\n",
+# <<< hakokeel supabase tuning <<<\n",
         port = secrets.pg_port,
         sock = layout.sock_dir.display()
     );
@@ -680,7 +680,7 @@ maintenance_work_mem = 32MB\n\
 
     let hba_path = layout.pgdata.join("pg_hba.conf");
     let hba = "\
-# Managed by boxpilot supabase
+# Managed by hakokeel supabase
 local   all             all                                     trust
 host    all             all             127.0.0.1/32            scram-sha-256
 host    all             all             ::1/128                 scram-sha-256
@@ -1129,7 +1129,7 @@ NOTIFY pgrst, 'reload schema';
         "Gateway routes   : /rest/v1 -> 127.0.0.1:{}, /auth/v1 -> 127.0.0.1:{}",
         secrets.rest_port, secrets.auth_port
     );
-    println!("\nPrint keys for your app with: boxpilot supabase keys --env");
+    println!("\nPrint keys for your app with: hakokeel supabase keys --env");
     Ok(())
 }
 
@@ -1145,7 +1145,7 @@ pub fn supabase_status(paths: &StatePaths) -> Result<()> {
 
     let targets = [DB_SERVICE, AUTH_SERVICE, REST_SERVICE];
     let mut total_rss = 0u64;
-    println!("=== boxpilot supabase status ===");
+    println!("=== hakokeel supabase status ===");
     for name in targets {
         if let Some(s) = svcs.iter().find(|x| x.name == name) {
             let rss = s.rss_bytes.unwrap_or(0);
@@ -1199,7 +1199,7 @@ fn load_or_create_secrets_readonly(paths: &StatePaths) -> Result<SupabaseSecrets
     let sp = secrets_path(paths);
     let raw = fs::read_to_string(&sp).with_context(|| {
         format!(
-            "Supabase not initialized ({} missing); run `boxpilot supabase up`",
+            "Supabase not initialized ({} missing); run `hakokeel supabase up`",
             sp.display()
         )
     })?;
@@ -1342,7 +1342,7 @@ mod tests {
         let mut tar_bytes = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_bytes);
-            let data = b"hello boxpilot supabase";
+            let data = b"hello hakokeel supabase";
             let mut header = tar::Header::new_gnu();
             header.set_size(data.len() as u64);
             header.set_mode(0o644);
@@ -1364,7 +1364,7 @@ mod tests {
         let out_dir = base.join("out");
         extract_tar_xz(&xz_path, &out_dir).unwrap();
         let extracted = fs::read_to_string(out_dir.join("sub/hello.txt")).unwrap();
-        assert_eq!(extracted, "hello boxpilot supabase");
+        assert_eq!(extracted, "hello hakokeel supabase");
         assert!(!xz_path.exists());
 
         let _ = fs::remove_dir_all(&base);

@@ -19,12 +19,12 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const AUTOSTART_BEGIN: &str = "# >>> boxpilot autostart >>>";
-const AUTOSTART_END: &str = "# <<< boxpilot autostart <<<";
+const AUTOSTART_BEGIN: &str = "# >>> hakokeel autostart >>>";
+const AUTOSTART_END: &str = "# <<< hakokeel autostart <<<";
 
 #[derive(Parser)]
 #[command(
-    name = "boxpilot",
+    name = "hakokeel",
     version,
     about = "Rootless process supervisor & single-port reverse proxy for restricted Linux sandboxes and VPS"
 )]
@@ -41,7 +41,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Create a sample boxpilot.toml if it does not already exist
+    /// Create a sample hakokeel.toml if it does not already exist
     Init {
         /// Custom config file path
         #[arg(short, long)]
@@ -113,7 +113,7 @@ pub enum Commands {
         #[arg(long, default_value_t = 30)]
         timeout_secs: u64,
     },
-    /// Stop and remove a service from boxpilot.toml
+    /// Stop and remove a service from hakokeel.toml
     Rm { name: String },
     /// View service logs
     Logs {
@@ -168,7 +168,7 @@ pub enum Commands {
     },
     /// Stop all services, proxy, and shut down the daemon
     Down,
-    /// Configure automatic `boxpilot up` on login shell startup (~/.profile)
+    /// Configure automatic `hakokeel up` on login shell startup (~/.profile)
     Autostart {
         #[arg(long, conflicts_with_all = ["disable", "status"])]
         enable: bool,
@@ -221,7 +221,7 @@ pub enum ProxyCommands {
 pub enum TunnelCommands {
     /// Start a Cloudflare Quick Tunnel (or named tunnel with --token)
     Start {
-        /// Target local URL (defaults to boxpilot proxy on 127.0.0.1:<port>)
+        /// Target local URL (defaults to hakokeel proxy on 127.0.0.1:<port>)
         #[arg(long)]
         target: Option<String>,
         /// Optional Cloudflare Tunnel token for a persistent custom domain
@@ -275,7 +275,7 @@ pub fn run_entrypoint() -> Result<()> {
     let prog_name = Path::new(&argv0)
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("boxpilot");
+        .unwrap_or("hakokeel");
 
     if prog_name == "systemctl" {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -509,7 +509,7 @@ pub fn run_entrypoint() -> Result<()> {
         }
         Commands::Down => {
             if !is_daemon_running(&paths) {
-                println!("boxpilot daemon is not running");
+                println!("hakokeel daemon is not running");
                 return Ok(());
             }
             let resp = send_request(&paths, &Request::Shutdown)?;
@@ -530,10 +530,10 @@ pub fn run_entrypoint() -> Result<()> {
             let profile = profile_path()?;
             if enable {
                 set_autostart(&profile, true)?;
-                println!("enabled boxpilot autostart in {}", profile.display());
+                println!("enabled hakokeel autostart in {}", profile.display());
             } else if disable {
                 set_autostart(&profile, false)?;
-                println!("disabled boxpilot autostart in {}", profile.display());
+                println!("disabled hakokeel autostart in {}", profile.display());
             } else {
                 let _ = status;
                 let enabled = is_autostart_enabled(&profile);
@@ -795,7 +795,7 @@ pub(crate) fn start_tunnel(
         std::thread::sleep(Duration::from_millis(250));
     }
     anyhow::bail!(
-        "URL not printed within 20s; check `boxpilot logs {}`",
+        "URL not printed within 20s; check `hakokeel logs {}`",
         TUNNEL_SERVICE_NAME
     )
 }
@@ -894,7 +894,7 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
     for arg in args {
         match arg.as_str() {
             "--version" => {
-                println!("boxpilot systemctl-compat {}", env!("CARGO_PKG_VERSION"));
+                println!("hakokeel systemctl-compat {}", env!("CARGO_PKG_VERSION"));
                 return Ok(0);
             }
             "--no-pager" | "--quiet" | "-q" | "--plain" | "--no-legend" => {}
@@ -909,7 +909,7 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
             let unit = match positional.get(1) {
                 Some(u) => normalize_unit_name(u),
                 None => {
-                    eprintln!("systemctl (boxpilot): missing unit name");
+                    eprintln!("systemctl (hakokeel): missing unit name");
                     return Ok(1);
                 }
             };
@@ -927,7 +927,7 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
             let unit = match positional.get(1) {
                 Some(u) => normalize_unit_name(u),
                 None => {
-                    eprintln!("systemctl (boxpilot): missing unit name");
+                    eprintln!("systemctl (hakokeel): missing unit name");
                     return Ok(1);
                 }
             };
@@ -947,7 +947,7 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
             let unit = match positional.get(1) {
                 Some(u) => normalize_unit_name(u),
                 None => {
-                    eprintln!("systemctl (boxpilot): missing unit name");
+                    eprintln!("systemctl (hakokeel): missing unit name");
                     return Ok(1);
                 }
             };
@@ -1042,7 +1042,7 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
             Ok(0)
         }
         other => {
-            eprintln!("systemctl (boxpilot): unsupported subcommand '{}'", other);
+            eprintln!("systemctl (hakokeel): unsupported subcommand '{}'", other);
             Ok(1)
         }
     }
@@ -1057,7 +1057,7 @@ fn print_systemctl_unit(svc: &ServiceStatus) {
         "exited" => "inactive (exited)",
         other => other,
     };
-    println!("● {}.service - managed by boxpilot", svc.name);
+    println!("● {}.service - managed by hakokeel", svc.name);
     println!("   Active: {}", active_label);
     if let Some(pid) = svc.pid {
         println!(" Main PID: {}", pid);
@@ -1079,7 +1079,7 @@ fn print_status_table(
     tunnel_url: Option<&str>,
 ) {
     if !daemon_up {
-        println!("boxpilot daemon is not running.");
+        println!("hakokeel daemon is not running.");
         return;
     }
     if let Some(p) = proxy {
@@ -1103,7 +1103,7 @@ fn print_status_table(
         println!("Tunnel : {}", url);
     }
     if services.is_empty() {
-        println!("No services registered. Use `boxpilot run <name> -- <cmd>` to add one.");
+        println!("No services registered. Use `hakokeel run <name> -- <cmd>` to add one.");
         return;
     }
     println!(
@@ -1249,7 +1249,7 @@ fn set_autostart(profile: &Path, enable: bool) -> Result<()> {
     let stripped = strip_autostart_block(&content);
     let new_content = if enable {
         let exe =
-            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/boxpilot"));
+            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/hakokeel"));
         let block = format!(
             "\n{}\n{} up >/dev/null 2>&1 || true\n{}\n",
             AUTOSTART_BEGIN,
@@ -1267,14 +1267,17 @@ fn set_autostart(profile: &Path, enable: bool) -> Result<()> {
 }
 
 fn strip_autostart_block(content: &str) -> String {
+    const LEGACY_BEGIN: &str = "# >>> boxpilot autostart >>>";
+    const LEGACY_END: &str = "# <<< boxpilot autostart <<<";
     let mut out = String::new();
     let mut in_block = false;
     for line in content.lines() {
-        if line.trim() == AUTOSTART_BEGIN {
+        let trimmed = line.trim();
+        if trimmed == AUTOSTART_BEGIN || trimmed == LEGACY_BEGIN {
             in_block = true;
             continue;
         }
-        if line.trim() == AUTOSTART_END {
+        if trimmed == AUTOSTART_END || trimmed == LEGACY_END {
             in_block = false;
             continue;
         }
@@ -1297,15 +1300,15 @@ fn install_shims() -> Result<()> {
 
     if target.symlink_metadata().is_ok() {
         let existing_link = fs::read_link(target).ok();
-        let points_to_boxpilot = existing_link
+        let points_to_hakokeel = existing_link
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .map(|n| n == "boxpilot")
+            .map(|n| n == "hakokeel" || n == "boxpilot")
             .unwrap_or(false);
-        if !points_to_boxpilot {
+        if !points_to_hakokeel {
             anyhow::bail!(
-                "refusing to overwrite existing {} (not a symlink to boxpilot)",
+                "refusing to overwrite existing {} (not a symlink to hakokeel or legacy boxpilot)",
                 target.display()
             );
         }
@@ -1351,7 +1354,7 @@ mod tests {
 
     #[test]
     fn test_strip_autostart_block() {
-        let input = "export FOO=bar\n# >>> boxpilot autostart >>>\n/usr/local/bin/boxpilot up >/dev/null 2>&1 || true\n# <<< boxpilot autostart <<<\nexport BAZ=1\n";
+        let input = "export FOO=bar\n# >>> hakokeel autostart >>>\n/usr/local/bin/hakokeel up >/dev/null 2>&1 || true\n# <<< hakokeel autostart <<<\n# >>> boxpilot autostart >>>\n/usr/local/bin/boxpilot up >/dev/null 2>&1 || true\n# <<< boxpilot autostart <<<\nexport BAZ=1\n";
         assert_eq!(
             strip_autostart_block(input),
             "export FOO=bar\nexport BAZ=1\n"

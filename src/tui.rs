@@ -429,7 +429,7 @@ pub fn run_top(paths: &StatePaths, once: bool, interval_ms: u64) -> Result<()> {
 
     if !io::stdin().is_terminal() {
         anyhow::bail!(
-            "interactive TUI requires a TTY; run via 'ssh -t ... boxpilot top' or use 'boxpilot top --once'"
+            "interactive TUI requires a TTY; run via 'ssh -t ... hakokeel top' or use 'hakokeel top --once'"
         );
     }
 
@@ -693,7 +693,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
 
     let mut lines = vec![Line::from(vec![
         Span::styled(
-            format!(" boxpilot v{} ", env!("CARGO_PKG_VERSION")),
+            format!(" hakokeel v{} ", env!("CARGO_PKG_VERSION")),
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Cyan)
@@ -824,7 +824,7 @@ fn draw_services_table(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
     let block = Block::default().borders(Borders::ALL).title(" Services ");
     if app.services.is_empty() {
         let msg = if app.daemon_up {
-            "No services registered. Use `boxpilot run <name> -- <cmd>`."
+            "No services registered. Use `hakokeel run <name> -- <cmd>`."
         } else {
             "Daemon is stopped. Press 'u' to start/reload."
         };
@@ -1133,7 +1133,7 @@ oom_group_kill 0
             }
             text.push('\n');
         }
-        let expected_header = format!("boxpilot v{}", env!("CARGO_PKG_VERSION"));
+        let expected_header = format!("hakokeel v{}", env!("CARGO_PKG_VERSION"));
         assert!(text.contains(&expected_header), "missing header:\n{}", text);
         assert!(text.contains("4.00 GiB"), "missing memory quota:\n{}", text);
         assert!(text.contains("1.25 cores"), "missing cpu quota:\n{}", text);

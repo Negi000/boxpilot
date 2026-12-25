@@ -20,21 +20,21 @@ pub struct StatePaths {
 
 impl StatePaths {
     pub fn resolve() -> Self {
-        let home = std::env::var_os("BOXPILOT_HOME")
+        let home = std::env::var_os("HAKOKEEL_HOME")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::var_os("HOME")
                     .filter(|s| !s.is_empty())
-                    .map(|h| PathBuf::from(h).join(".boxpilot"))
+                    .map(|h| PathBuf::from(h).join(".hakokeel"))
             })
-            .unwrap_or_else(|| PathBuf::from("/tmp/.boxpilot"));
+            .unwrap_or_else(|| PathBuf::from("/tmp/.hakokeel"));
         Self::from_home(home)
     }
 
     pub fn from_home(home: PathBuf) -> Self {
-        let config = home.join("boxpilot.toml");
-        let sock = home.join("boxpilot.sock");
+        let config = home.join("hakokeel.toml");
+        let sock = home.join("hakokeel.sock");
         let daemon_pid = home.join("daemon.pid");
         let daemon_log = home.join("daemon.log");
         let logs_dir = home.join("logs");
@@ -360,14 +360,14 @@ pub fn extract_listen_port(listen: &str) -> Result<u16> {
 }
 
 pub fn sample_config_toml() -> &'static str {
-    r#"# boxpilot configuration
+    r#"# hakokeel configuration
 # Add services manually or run:
-#   boxpilot run my-app --health-port 3000 -- node server.js
+#   hakokeel run my-app --health-port 3000 -- node server.js
 # Add proxy routes:
-#   boxpilot proxy route /game --static-dir /root/my-game
-#   boxpilot proxy route /ai --upstream 127.0.0.1:8000
+#   hakokeel proxy route /game --static-dir /root/my-game
+#   hakokeel proxy route /ai --upstream 127.0.0.1:8000
 # Or launch Docker-free Supabase Core:
-#   boxpilot supabase up
+#   hakokeel supabase up
 
 [proxy]
 enabled = false

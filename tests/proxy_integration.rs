@@ -84,11 +84,11 @@ fn spawn_mock_upstream() -> (u16, thread::JoinHandle<()>) {
 
 #[test]
 fn test_proxy_portal_static_traversal_http_and_websocket_upgrade() {
-    let bin = env!("CARGO_BIN_EXE_boxpilot");
+    let bin = env!("CARGO_BIN_EXE_hakokeel");
     let home = temp_home("e2e");
     let game_dir = home.join("game");
     fs::create_dir_all(&game_dir).unwrap();
-    fs::write(game_dir.join("index.html"), "<h1>BoxPilot Game</h1>").unwrap();
+    fs::write(game_dir.join("index.html"), "<h1>HakoKeel Game</h1>").unwrap();
     fs::write(game_dir.join("engine.wasm"), b"\x00asm\x01\x00\x00\x00").unwrap();
 
     let (upstream_port, upstream_thread) = spawn_mock_upstream();
@@ -97,7 +97,7 @@ fn test_proxy_portal_static_traversal_http_and_websocket_upgrade() {
 
     // Enable proxy on ephemeral port.
     let out = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["proxy", "enable", "--listen", &proxy_addr])
         .output()
         .unwrap();
@@ -109,7 +109,7 @@ fn test_proxy_portal_static_traversal_http_and_websocket_upgrade() {
 
     // Mount static browser game route and HTTP/WS upstream route.
     let out = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args([
             "proxy",
             "route",
@@ -126,7 +126,7 @@ fn test_proxy_portal_static_traversal_http_and_websocket_upgrade() {
     );
 
     let out = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args([
             "proxy",
             "route",
@@ -143,7 +143,7 @@ fn test_proxy_portal_static_traversal_http_and_websocket_upgrade() {
     );
 
     // 1. Health endpoint
-    let health = http_get_raw(&proxy_addr, "/__boxpilot/health");
+    let health = http_get_raw(&proxy_addr, "/__hakokeel/health");
     assert!(health.starts_with("HTTP/1.1 200"));
     assert!(health.contains(r#"{"ok":true}"#));
 
@@ -161,7 +161,7 @@ fn test_proxy_portal_static_traversal_http_and_websocket_upgrade() {
     // 4. Static index.html
     let idx = http_get_raw(&proxy_addr, "/game/");
     assert!(idx.starts_with("HTTP/1.1 200"));
-    assert!(idx.contains("<h1>BoxPilot Game</h1>"));
+    assert!(idx.contains("<h1>HakoKeel Game</h1>"));
 
     // 5. Static .wasm MIME type
     let wasm = http_get_raw(&proxy_addr, "/game/engine.wasm");
@@ -171,7 +171,7 @@ fn test_proxy_portal_static_traversal_http_and_websocket_upgrade() {
         .contains("content-type: application/wasm"));
 
     // 6. Path traversal blocked (403)
-    let trav = http_get_raw(&proxy_addr, "/game/../boxpilot.toml");
+    let trav = http_get_raw(&proxy_addr, "/game/../hakokeel.toml");
     assert!(trav.starts_with("HTTP/1.1 403"));
 
     // 7. Upstream HTTP reverse proxy (strip prefix)
@@ -214,7 +214,7 @@ fn test_proxy_portal_static_traversal_http_and_websocket_upgrade() {
 
     // Shutdown cleanly.
     let down = Command::new(bin)
-        .env("BOXPILOT_HOME", &home)
+        .env("HAKOKEEL_HOME", &home)
         .args(["down"])
         .output()
         .unwrap();

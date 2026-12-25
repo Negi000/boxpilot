@@ -1,4 +1,4 @@
-# Contributing to boxpilot
+# Contributing to hakokeel
 
 Thank you for your interest in contributing!
 
