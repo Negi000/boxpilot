@@ -62,7 +62,11 @@ fn test_supervisor_lifecycle_crash_recovery_and_systemctl_shim() {
         .output()
         .unwrap();
     let logs_text = String::from_utf8_lossy(&logs_out.stdout);
-    assert!(logs_text.contains("hb-0"), "logs missing hb-0: {}", logs_text);
+    assert!(
+        logs_text.contains("hb-0"),
+        "logs missing hb-0: {}",
+        logs_text
+    );
 
     // Simulate a crash (SIGKILL) and verify auto-restart.
     unsafe {

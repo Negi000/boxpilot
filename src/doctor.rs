@@ -216,7 +216,10 @@ pub fn format_report(r: &SystemReport) -> String {
         }
     ));
     match r.capabilities.landlock_abi {
-        Some(abi) => out.push_str(&format!("Landlock LSM           : supported (ABI v{})\n", abi)),
+        Some(abi) => out.push_str(&format!(
+            "Landlock LSM           : supported (ABI v{})\n",
+            abi
+        )),
         None => out.push_str("Landlock LSM           : unsupported\n"),
     }
     out.push_str(&format!(

@@ -1,6 +1,9 @@
 [package]
 name = "boxpilot"
-version = "0.5.0"
+version = "0.6.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Negi000/boxpilot"
+readme = "README.md"
 edition = "2021"
 description = "Rootless process supervisor, single-port reverse proxy, TUI, and Docker-free Supabase stack for restricted Linux sandboxes and VPS"
 
@@ -29,3 +32,4 @@ strip = true
 lto = true
 codegen-units = 1
 opt-level = "z"
+panic = "abort"

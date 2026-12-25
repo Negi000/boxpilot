@@ -1,7 +1,10 @@
 use crate::cli::{format_uptime, read_active_tunnel_url, start_tunnel, stop_tunnel};
 use crate::config::{load_config, save_config, StatePaths};
 use crate::daemon::{ensure_daemon_running, is_daemon_running, send_request};
-use crate::doctor::{collect_report, format_bytes, parse_cgroup_cpu_max, parse_cgroup_memory_max, parse_meminfo_total_bytes};
+use crate::doctor::{
+    collect_report, format_bytes, parse_cgroup_cpu_max, parse_cgroup_memory_max,
+    parse_meminfo_total_bytes,
+};
 use crate::protocol::{ProxyStatus, Request, ServiceStatus};
 use crate::tunnel::TUNNEL_SERVICE_NAME;
 use anyhow::Result;
@@ -138,10 +141,7 @@ impl ResourceSampler {
 
     fn sample_cpu(&mut self) -> CpuSample {
         let now = Instant::now();
-        let delta_wall_usec = now
-            .duration_since(self.prev_time)
-            .as_micros()
-            .max(1) as u64;
+        let delta_wall_usec = now.duration_since(self.prev_time).as_micros().max(1) as u64;
 
         // Refresh cgroup cpu.max dynamically if available.
         if let Ok(content) = fs::read_to_string("/sys/fs/cgroup/cpu.max") {
@@ -486,9 +486,9 @@ pub fn run_top(paths: &StatePaths, once: bool, interval_ms: u64) -> Result<()> {
                         }
                         KeyCode::Char('s') => {
                             if let Some(name) = app.selected_service_name().map(|s| s.to_string()) {
-                                match ensure_daemon_running(paths)
-                                    .and_then(|_| send_request(paths, &Request::Start { name: name.clone() }))
-                                {
+                                match ensure_daemon_running(paths).and_then(|_| {
+                                    send_request(paths, &Request::Start { name: name.clone() })
+                                }) {
                                     Ok(r) => app.status_msg = r.message,
                                     Err(e) => app.status_msg = format!("Start failed: {}", e),
                                 }
@@ -510,9 +510,9 @@ pub fn run_top(paths: &StatePaths, once: bool, interval_ms: u64) -> Result<()> {
                         }
                         KeyCode::Char('r') => {
                             if let Some(name) = app.selected_service_name().map(|s| s.to_string()) {
-                                match ensure_daemon_running(paths)
-                                    .and_then(|_| send_request(paths, &Request::Restart { name: name.clone() }))
-                                {
+                                match ensure_daemon_running(paths).and_then(|_| {
+                                    send_request(paths, &Request::Restart { name: name.clone() })
+                                }) {
                                     Ok(r) => app.status_msg = r.message,
                                     Err(e) => app.status_msg = format!("Restart failed: {}", e),
                                 }
@@ -539,7 +539,8 @@ pub fn run_top(paths: &StatePaths, once: bool, interval_ms: u64) -> Result<()> {
                         }
                         KeyCode::Char('t') => {
                             if app.tunnel_busy {
-                                app.status_msg = "Tunnel operation already in progress...".to_string();
+                                app.status_msg =
+                                    "Tunnel operation already in progress...".to_string();
                             } else {
                                 let is_running = app
                                     .services
@@ -568,8 +569,10 @@ pub fn run_top(paths: &StatePaths, once: bool, interval_ms: u64) -> Result<()> {
                         }
                         KeyCode::PageUp => {
                             let max_scroll = app.log_lines.len().saturating_sub(1);
-                            app.log_scroll_from_bottom =
-                                app.log_scroll_from_bottom.saturating_add(10).min(max_scroll);
+                            app.log_scroll_from_bottom = app
+                                .log_scroll_from_bottom
+                                .saturating_add(10)
+                                .min(max_scroll);
                         }
                         KeyCode::PageDown => {
                             app.log_scroll_from_bottom =
@@ -662,7 +665,9 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
     let daemon_span = if app.daemon_up {
         Span::styled(
             "online",
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
         )
     } else {
         Span::styled(
@@ -677,7 +682,10 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &TuiApp) {
             Style::default().fg(Color::Cyan),
         ),
         Some(p) if p.enabled => Span::styled(
-            format!("error ({})", p.last_error.as_deref().unwrap_or("bind failed")),
+            format!(
+                "error ({})",
+                p.last_error.as_deref().unwrap_or("bind failed")
+            ),
             Style::default().fg(Color::Red),
         ),
         _ => Span::styled("off", Style::default().fg(Color::DarkGray)),
@@ -799,11 +807,7 @@ fn draw_left_pane(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
         .unwrap_or(false);
 
     if has_routes && area.height >= 9 {
-        let route_count = app
-            .proxy
-            .as_ref()
-            .map(|p| p.routes.len())
-            .unwrap_or(0);
+        let route_count = app.proxy.as_ref().map(|p| p.routes.len()).unwrap_or(0);
         let route_h = (route_count as u16 + 2).min(6).min(area.height / 2);
         let split = Layout::default()
             .direction(Direction::Vertical)
@@ -832,8 +836,11 @@ fn draw_services_table(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
         return;
     }
 
-    let header = Row::new(vec!["NAME", "STATE", "PID", "UP", "RST", "MEM", "PORT"])
-        .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD));
+    let header = Row::new(vec!["NAME", "STATE", "PID", "UP", "RST", "MEM", "PORT"]).style(
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    );
 
     let rows: Vec<Row> = app
         .services
@@ -913,14 +920,19 @@ fn draw_routes_panel(frame: &mut Frame, area: Rect, app: &TuiApp) {
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("{} ", prefix),
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!("-> {}", target)),
             ]));
         }
     }
-    let widget = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(" Proxy Routes "));
+    let widget = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Proxy Routes "),
+    );
     frame.render_widget(widget, area);
 }
 
@@ -1006,7 +1018,7 @@ fn read_tail_lines(path: &std::path::Path, max_lines: usize) -> Vec<String> {
     };
     let reader = BufReader::new(file);
     let mut ring = Vec::new();
-    for line in reader.lines().flatten() {
+    for line in reader.lines().map_while(Result::ok) {
         ring.push(line);
     }
     let start = ring.len().saturating_sub(max_lines);
@@ -1126,7 +1138,11 @@ oom_group_kill 0
         assert!(text.contains("1.25 cores"), "missing cpu quota:\n{}", text);
         assert!(text.contains("demo-ai"), "missing service name:\n{}", text);
         assert!(text.contains("/ai"), "missing proxy route:\n{}", text);
-        assert!(text.contains("ai heartbeat ok"), "missing log line:\n{}", text);
+        assert!(
+            text.contains("ai heartbeat ok"),
+            "missing log line:\n{}",
+            text
+        );
 
         // Small terminal 60x18 (must not panic)
         let small = TestBackend::new(60, 18);

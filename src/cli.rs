@@ -1,7 +1,7 @@
 use crate::config::{
     extract_listen_port, load_config, normalize_route_prefix, normalize_unit_name,
-    normalize_upstream_addr, sample_config_toml, save_config, validate_service_name,
-    RestartPolicy, RouteConfig, ServiceConfig, StatePaths,
+    normalize_upstream_addr, sample_config_toml, save_config, validate_service_name, RestartPolicy,
+    RouteConfig, ServiceConfig, StatePaths,
 };
 use crate::daemon::{ensure_daemon_running, is_daemon_running, run_daemon, send_request};
 use crate::doctor::{self, format_bytes};
@@ -187,7 +187,7 @@ pub enum ProxyCommands {
     },
     /// Enable the built-in reverse proxy
     Enable {
-        /// Address and port to bind (e.g. 0.0.0.0:18080)
+        /// Address and port to bind (e.g. 127.0.0.1:18080 or 0.0.0.0:18080)
         #[arg(long)]
         listen: Option<String>,
     },
@@ -710,7 +710,7 @@ pub(crate) fn start_tunnel(
     let log_path = paths.service_log(TUNNEL_SERVICE_NAME);
     let _ = fs::remove_file(&log_path);
 
-    let cmd_args = if let Some(ref tok) = token {
+    let cmd_args = if token.is_some() {
         vec![
             cloudflared_bin.to_string_lossy().into_owned(),
             "tunnel".to_string(),
@@ -718,8 +718,6 @@ pub(crate) fn start_tunnel(
             "--protocol".to_string(),
             "http2".to_string(),
             "run".to_string(),
-            "--token".to_string(),
-            tok.clone(),
         ]
     } else {
         vec![
@@ -738,6 +736,9 @@ pub(crate) fn start_tunnel(
         "SSL_CERT_FILE".to_string(),
         cert_path.to_string_lossy().into_owned(),
     );
+    if let Some(ref tok) = token {
+        env.insert("TUNNEL_TOKEN".to_string(), tok.clone());
+    }
 
     cfg.services.insert(
         TUNNEL_SERVICE_NAME.to_string(),
@@ -859,7 +860,10 @@ fn handle_tunnel_command(paths: &StatePaths, action: TunnelCommands) -> Result<(
     Ok(())
 }
 
-pub(crate) fn read_active_tunnel_url(paths: &StatePaths, services: &[ServiceStatus]) -> Option<String> {
+pub(crate) fn read_active_tunnel_url(
+    paths: &StatePaths,
+    services: &[ServiceStatus],
+) -> Option<String> {
     let running = services
         .iter()
         .any(|s| s.name == TUNNEL_SERVICE_NAME && s.state == "running");
@@ -1164,14 +1168,12 @@ fn show_logs(log_path: &Path, lines: usize, follow: bool) -> Result<()> {
         }
     }
 
-    let file = File::open(log_path)
-        .with_context(|| format!("failed to open {}", log_path.display()))?;
+    let file =
+        File::open(log_path).with_context(|| format!("failed to open {}", log_path.display()))?;
     let reader = BufReader::new(&file);
     let mut ring: Vec<String> = Vec::new();
-    for line in reader.lines() {
-        if let Ok(l) = line {
-            ring.push(l);
-        }
+    for l in reader.lines().map_while(Result::ok) {
+        ring.push(l);
     }
     let start = ring.len().saturating_sub(lines);
     for line in &ring[start..] {
@@ -1225,8 +1227,8 @@ fn set_autostart(profile: &Path, enable: bool) -> Result<()> {
 
     let stripped = strip_autostart_block(&content);
     let new_content = if enable {
-        let exe = std::env::current_exe()
-            .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/boxpilot"));
+        let exe =
+            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/boxpilot"));
         let block = format!(
             "\n{}\n{} up >/dev/null 2>&1 || true\n{}\n",
             AUTOSTART_BEGIN,
@@ -1329,7 +1331,10 @@ mod tests {
     #[test]
     fn test_strip_autostart_block() {
         let input = "export FOO=bar\n# >>> boxpilot autostart >>>\n/usr/local/bin/boxpilot up >/dev/null 2>&1 || true\n# <<< boxpilot autostart <<<\nexport BAZ=1\n";
-        assert_eq!(strip_autostart_block(input), "export FOO=bar\nexport BAZ=1\n");
+        assert_eq!(
+            strip_autostart_block(input),
+            "export FOO=bar\nexport BAZ=1\n"
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt as StdCommandExt, ExitStatusExt};
@@ -91,8 +92,12 @@ struct DaemonState {
 }
 
 pub fn send_request(paths: &StatePaths, req: &Request) -> Result<Response> {
-    let stream = UnixStream::connect(&paths.sock)
-        .with_context(|| format!("failed to connect to daemon socket {}", paths.sock.display()))?;
+    let stream = UnixStream::connect(&paths.sock).with_context(|| {
+        format!(
+            "failed to connect to daemon socket {}",
+            paths.sock.display()
+        )
+    })?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
@@ -129,8 +134,10 @@ pub fn ensure_daemon_running(paths: &StatePaths) -> Result<()> {
     let log_file = OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(&paths.daemon_log)
         .with_context(|| format!("failed to open {}", paths.daemon_log.display()))?;
+    let _ = fs::set_permissions(&paths.daemon_log, fs::Permissions::from_mode(0o600));
     let log_err = log_file
         .try_clone()
         .context("failed to clone daemon log file descriptor")?;
@@ -187,8 +194,12 @@ async fn daemon_main(paths: StatePaths) -> Result<()> {
     );
 
     let _ = fs::remove_file(&paths.sock);
-    let listener = UnixListener::bind(&paths.sock)
-        .with_context(|| format!("failed to bind Unix socket {}", paths.sock.display()))?;
+    // Bind under a restrictive umask so the socket is never briefly world-accessible.
+    let old_umask = unsafe { libc::umask(0o177) };
+    let bound = UnixListener::bind(&paths.sock);
+    unsafe { libc::umask(old_umask) };
+    let listener =
+        bound.with_context(|| format!("failed to bind Unix socket {}", paths.sock.display()))?;
     let _ = fs::set_permissions(&paths.sock, fs::Permissions::from_mode(0o600));
     let _ = fs::write(&paths.daemon_pid, format!("{}\n", std::process::id()));
 
@@ -200,7 +211,10 @@ async fn daemon_main(paths: StatePaths) -> Result<()> {
 
     // Auto-start services configured with autostart = true and apply proxy config
     if let Err(e) = reload_services(&state, true).await {
-        eprintln!("[{}] failed to load initial config: {e:#}", utc_timestamp_now());
+        eprintln!(
+            "[{}] failed to load initial config: {e:#}",
+            utc_timestamp_now()
+        );
     }
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -257,17 +271,51 @@ async fn daemon_main(paths: StatePaths) -> Result<()> {
     Ok(())
 }
 
+/// Returns the process's real kernel effective UID from `/proc/self/status`
+/// (falling back to `libc::geteuid()`). Under `proot -0`, `geteuid()` is faked as 0
+/// while `SO_PEERCRED` reports the real host/container UID (e.g. 1000).
+fn real_euid() -> u32 {
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(eff) = rest.split_whitespace().nth(1) {
+                    if let Ok(uid) = eff.parse::<u32>() {
+                        return uid;
+                    }
+                }
+            }
+        }
+    }
+    unsafe { libc::geteuid() }
+}
+
 async fn handle_client(
     stream: TokioUnixStream,
     state: Arc<Mutex<DaemonState>>,
     shutdown_tx: watch::Sender<bool>,
 ) -> Result<()> {
+    let peer_uid = stream.peer_cred().ok().map(|c| c.uid());
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = TokioBufReader::new(read_half);
     let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
+    // Cap request size (1 MiB) and wait time (10s) so a local client cannot exhaust memory or hang a task.
+    let mut limited = tokio::io::AsyncReadExt::take(&mut reader, 1024 * 1024);
+    let n = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        limited.read_line(&mut line),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("request read timeout"))??;
     if n == 0 {
         return Ok(());
+    }
+    // Reject peers running as a different (non-root) uid.
+    if let Some(uid) = peer_uid {
+        let me_euid = unsafe { libc::geteuid() };
+        let me_real = real_euid();
+        if uid != me_euid && uid != me_real && uid != 0 {
+            return Ok(());
+        }
     }
 
     let resp = match serde_json::from_str::<Request>(&line) {
@@ -343,15 +391,18 @@ async fn reload_services(state: &Arc<Mutex<DaemonState>>, start_autostart: bool)
             if let Some(entry) = guard.services.get(name) {
                 let mut rt = entry.lock().await;
                 rt.config = svc_cfg.clone();
-                if start_autostart && svc_cfg.autostart && !rt.is_task_active() && rt.state != "stopped" {
-                    to_start.push(name.clone());
-                } else if start_autostart && svc_cfg.autostart && !rt.is_task_active() && rt.last_exit_code.is_none() {
+                if start_autostart
+                    && svc_cfg.autostart
+                    && !rt.is_task_active()
+                    && (rt.state != "stopped" || rt.last_exit_code.is_none())
+                {
                     to_start.push(name.clone());
                 }
             } else {
-                guard
-                    .services
-                    .insert(name.clone(), Arc::new(Mutex::new(RuntimeService::new(svc_cfg.clone()))));
+                guard.services.insert(
+                    name.clone(),
+                    Arc::new(Mutex::new(RuntimeService::new(svc_cfg.clone()))),
+                );
                 if start_autostart && svc_cfg.autostart {
                     to_start.push(name.clone());
                 }
@@ -392,11 +443,13 @@ async fn start_service(
     let (paths, entry) = {
         let mut guard = state.lock().await;
         let cfg = load_config(&guard.paths.config)?;
-        let svc_cfg = cfg
-            .services
-            .get(name)
-            .cloned()
-            .with_context(|| format!("service '{}' not found in {}", name, guard.paths.config.display()))?;
+        let svc_cfg = cfg.services.get(name).cloned().with_context(|| {
+            format!(
+                "service '{}' not found in {}",
+                name,
+                guard.paths.config.display()
+            )
+        })?;
         let entry = guard
             .services
             .entry(name.to_string())
@@ -405,7 +458,11 @@ async fn start_service(
         {
             let mut rt = entry.lock().await;
             if rt.is_task_active() && rt.state == "running" {
-                return Ok(format!("service '{}' is already running (pid={})", name, rt.pid.unwrap_or(0)));
+                return Ok(format!(
+                    "service '{}' is already running (pid={})",
+                    name,
+                    rt.pid.unwrap_or(0)
+                ));
             }
             rt.config = svc_cfg;
         }
@@ -634,8 +691,12 @@ async fn supervise_service(
         }
 
         if stopped_by_user || *stop_rx.borrow() == LoopSignal::Stop {
-            append_log_line(&log_writer, "sys", &format!("stopped '{}' (pid={})", name, pid))
-                .await;
+            append_log_line(
+                &log_writer,
+                "sys",
+                &format!("stopped '{}' (pid={})", name, pid),
+            )
+            .await;
             let mut rt = entry.lock().await;
             rt.state = "stopped".to_string();
             rt.pid = None;
@@ -645,9 +706,7 @@ async fn supervise_service(
 
         let (code, success) = match exit_status {
             Some(status) => {
-                let c = status
-                    .code()
-                    .or_else(|| status.signal().map(|s| 128 + s));
+                let c = status.code().or_else(|| status.signal().map(|s| 128 + s));
                 (c, status.success())
             }
             None => (None, false),
@@ -660,7 +719,8 @@ async fn supervise_service(
                 "exited '{}' (pid={}, code={})",
                 name,
                 pid,
-                code.map(|c| c.to_string()).unwrap_or_else(|| "?".to_string())
+                code.map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".to_string())
             ),
         )
         .await;
@@ -702,7 +762,7 @@ async fn terminate_child(pid: u32, child: &mut tokio::process::Child) {
     }
 
     match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-        Ok(_) => return,
+        Ok(_) => (),
         Err(_) => {
             if pid > 0 {
                 kill_process_group(pid, libc::SIGKILL);
@@ -745,8 +805,10 @@ impl LogWriter {
         if let Ok(mut f) = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(&self.path)
         {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
             let line = format!("[{}] [{}] {}\n", utc_timestamp_now(), stream, text);
             let _ = f.write_all(line.as_bytes());
         }
@@ -785,7 +847,10 @@ pub fn format_unix_utc(secs: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
 
-    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, hour, min, sec)
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        y, m, d, hour, min, sec
+    )
 }
 
 #[allow(dead_code)]

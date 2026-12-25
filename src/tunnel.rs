@@ -9,12 +9,58 @@ use std::time::Duration;
 pub const TUNNEL_SERVICE_NAME: &str = "boxpilot-tunnel";
 const CACERT_URL: &str = "https://curl.se/ca/cacert.pem";
 
-pub fn cloudflared_download_url() -> Result<&'static str> {
+pub const CLOUDFLARED_VERSION: &str = "2026.12.2";
+
+/// Returns (url, pinned sha256) for the pinned cloudflared release.
+pub fn cloudflared_download_url() -> Result<(&'static str, &'static str)> {
     match std::env::consts::ARCH {
-        "x86_64" => Ok("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"),
-        "aarch64" => Ok("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64"),
+        "x86_64" => Ok((
+            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64",
+            "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2",
+        )),
+        "aarch64" => Ok((
+            "https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-arm64",
+            "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947",
+        )),
         other => anyhow::bail!("unsupported CPU architecture for cloudflared: {}", other),
     }
+}
+
+/// SHA-256 of a file as lowercase hex.
+pub fn sha256_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    Ok(ctx
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect())
+}
+
+/// Download and verify against a pinned SHA-256; the file is deleted on mismatch.
+pub fn fetch_verified(url: &str, dest: &Path, mode: Option<u32>, sha256: &str) -> Result<u64> {
+    let n = fetch_to_file(url, dest, mode)?;
+    let got = sha256_file(dest)?;
+    if !got.eq_ignore_ascii_case(sha256) {
+        let _ = fs::remove_file(dest);
+        anyhow::bail!(
+            "checksum mismatch for {} (expected {}, got {}); download discarded",
+            url,
+            sha256,
+            got
+        );
+    }
+    Ok(n)
 }
 
 pub fn fetch_to_file(url: &str, dest: &Path, mode: Option<u32>) -> Result<u64> {
@@ -54,8 +100,13 @@ pub fn fetch_to_file(url: &str, dest: &Path, mode: Option<u32>) -> Result<u64> {
             .with_context(|| format!("failed to chmod {}", tmp_path.display()))?;
     }
 
-    fs::rename(&tmp_path, dest)
-        .with_context(|| format!("failed to move {} to {}", tmp_path.display(), dest.display()))?;
+    fs::rename(&tmp_path, dest).with_context(|| {
+        format!(
+            "failed to move {} to {}",
+            tmp_path.display(),
+            dest.display()
+        )
+    })?;
     Ok(bytes)
 }
 
@@ -146,9 +197,13 @@ pub fn ensure_cloudflared(paths: &StatePaths) -> Result<(PathBuf, PathBuf)> {
 
     let bin_path = paths.bins_dir.join("cloudflared");
     if !bin_path.exists() {
-        let url = cloudflared_download_url()?;
-        eprintln!("downloading cloudflared -> {}", bin_path.display());
-        let bytes = fetch_to_file(url, &bin_path, Some(0o755))?;
+        let (url, sum) = cloudflared_download_url()?;
+        eprintln!(
+            "downloading cloudflared {} -> {}",
+            CLOUDFLARED_VERSION,
+            bin_path.display()
+        );
+        let bytes = fetch_verified(url, &bin_path, Some(0o755), sum)?;
         eprintln!(
             "downloaded cloudflared ({:.1} MiB)",
             bytes as f64 / (1024.0 * 1024.0)

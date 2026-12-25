@@ -30,7 +30,11 @@ fn test_top_once_snapshot() {
         ])
         .output()
         .unwrap();
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 
     std::thread::sleep(Duration::from_millis(800));
 

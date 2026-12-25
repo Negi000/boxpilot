@@ -24,6 +24,10 @@ use tokio::task::JoinHandle;
 type ProxyBody = BoxBody<Bytes, std::io::Error>;
 
 const CORS_ALLOW_METHODS: &str = "GET, HEAD, PUT, PATCH, POST, DELETE, OPTIONS";
+const MAX_CONNECTIONS: usize = 1024;
+const MAX_HEADER_BUF: usize = 64 * 1024;
+const UPSTREAM_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const UPSTREAM_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 const CORS_ALLOW_HEADERS: &str = "authorization, x-client-info, apikey, content-type, prefer, range, accept-profile, content-profile, x-supabase-api-version";
 const CORS_EXPOSE_HEADERS: &str = "content-range, x-supabase-api-version";
 
@@ -64,7 +68,7 @@ impl ProxyRuntime {
         let (snapshot_tx, _rx) = watch::channel(Arc::new(ProxySnapshot::default()));
         Self {
             enabled: false,
-            listen: "0.0.0.0:18080".to_string(),
+            listen: "127.0.0.1:18080".to_string(),
             listening: false,
             last_error: None,
             snapshot_tx,
@@ -147,19 +151,29 @@ async fn accept_loop(
     snap_rx: watch::Receiver<Arc<ProxySnapshot>>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
+    let limiter = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
         tokio::select! {
             res = listener.accept() => {
                 match res {
                     Ok((stream, peer_addr)) => {
                         let snap = snap_rx.borrow().clone();
+                        let permit = match limiter.clone().try_acquire_owned() {
+                            Ok(p) => p,
+                            Err(_) => { drop(stream); continue; }
+                        };
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let io = TokioIo::new(stream);
                             let svc = service_fn(move |req| {
                                 let s = snap.clone();
                                 async move { Ok::<_, std::convert::Infallible>(handle_request(req, peer_addr, s).await) }
                             });
                             let _ = hyper::server::conn::http1::Builder::new()
+                                .timer(hyper_util::rt::TokioTimer::new())
+                                .header_read_timeout(std::time::Duration::from_secs(10))
+                                .max_buf_size(MAX_HEADER_BUF)
+                                .max_headers(100)
                                 .preserve_header_case(false)
                                 .serve_connection(io, svc)
                                 .with_upgrades()
@@ -211,31 +225,32 @@ async fn handle_request(
     }
 
     // Kong-compatible Supabase API key validation and Authorization fallback injection.
-    if route.supabase_apikey_auth && !is_open_auth_path(&path) {
-        if !snap.supabase_api_keys.is_empty() {
-            let extracted = extract_supabase_apikey(
-                req.headers(),
-                req.uri().query(),
-                &snap.supabase_api_keys,
-            );
-            match extracted {
-                Some(apikey) if snap.supabase_api_keys.iter().any(|k| k == &apikey) => {
-                    if !req.headers().contains_key(AUTHORIZATION) {
-                        if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", apikey)) {
-                            req.headers_mut().insert(AUTHORIZATION, hv);
-                        }
+    if route.supabase_apikey_auth && !is_open_auth_path(&path) && !snap.supabase_api_keys.is_empty()
+    {
+        let extracted = extract_supabase_apikey(
+            req.headers(),
+            if is_websocket_upgrade(&req) {
+                req.uri().query()
+            } else {
+                None
+            },
+            &snap.supabase_api_keys,
+        );
+        match extracted {
+            Some(apikey) if key_is_valid(&snap.supabase_api_keys, &apikey) => {
+                if !req.headers().contains_key(AUTHORIZATION) {
+                    if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", apikey)) {
+                        req.headers_mut().insert(AUTHORIZATION, hv);
                     }
                 }
-                _ => {
-                    let mut resp = json_response(
-                        StatusCode::UNAUTHORIZED,
-                        r#"{"message":"Invalid API key"}"#,
-                    );
-                    if route.cors {
-                        apply_cors_headers(resp.headers_mut());
-                    }
-                    return resp;
+            }
+            _ => {
+                let mut resp =
+                    json_response(StatusCode::UNAUTHORIZED, r#"{"message":"Invalid API key"}"#);
+                if route.cors {
+                    apply_cors_headers(resp.headers_mut());
                 }
+                return resp;
             }
         }
     }
@@ -280,6 +295,59 @@ async fn handle_request(
     resp
 }
 
+/// Constant-time comparison against every configured key (no early exit).
+pub fn key_is_valid(keys: &[String], candidate: &str) -> bool {
+    let mut ok = false;
+    for k in keys {
+        let (a, b) = (k.as_bytes(), candidate.as_bytes());
+        let mut diff = (a.len() ^ b.len()) as u8;
+        for (i, x) in a.iter().enumerate() {
+            diff |= x ^ b.get(i).copied().unwrap_or(0);
+        }
+        ok |= std::hint::black_box(diff) == 0;
+    }
+    ok
+}
+
+/// Remove hop-by-hop headers (RFC 9110 §7.6.1) plus anything named in `Connection`.
+/// Prevents Connection-header smuggling tricks. WebSocket upgrades keep Connection/Upgrade.
+pub fn strip_hop_by_hop(headers: &mut HeaderMap, keep_upgrade: bool) {
+    let mut named: Vec<String> = Vec::new();
+    for v in headers.get_all(CONNECTION).iter() {
+        if let Ok(s) = v.to_str() {
+            for tok in s.split(',') {
+                let t = tok.trim().to_ascii_lowercase();
+                if !t.is_empty() {
+                    named.push(t);
+                }
+            }
+        }
+    }
+    for n in named {
+        if n == "upgrade" && keep_upgrade {
+            continue;
+        }
+        if n == "transfer-encoding" || n == "content-length" || n == "host" {
+            continue;
+        }
+        headers.remove(n.as_str());
+    }
+    for h in [
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+    ] {
+        headers.remove(h);
+    }
+    if !keep_upgrade {
+        headers.remove(CONNECTION);
+        headers.remove(UPGRADE);
+    }
+}
+
 pub fn is_open_auth_path(path: &str) -> bool {
     path.starts_with("/auth/v1/health")
         || path.starts_with("/auth/v1/verify")
@@ -310,9 +378,12 @@ pub fn extract_supabase_apikey(
         }
     }
     if let Some(auth) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        if let Some(tok) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
+        if let Some(tok) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        {
             let trimmed = tok.trim();
-            if valid_keys.iter().any(|k| k == trimmed) {
+            if key_is_valid(valid_keys, trimmed) {
                 return Some(trimmed.to_string());
             }
         }
@@ -335,10 +406,7 @@ fn cors_preflight_response() -> Response<ProxyBody> {
 
 fn apply_cors_headers(headers: &mut HeaderMap) {
     if !headers.contains_key("access-control-allow-origin") {
-        headers.insert(
-            "access-control-allow-origin",
-            HeaderValue::from_static("*"),
-        );
+        headers.insert("access-control-allow-origin", HeaderValue::from_static("*"));
     }
     if !headers.contains_key("access-control-expose-headers") {
         headers.insert(
@@ -398,15 +466,23 @@ pub fn rewrite_upstream_uri(uri: &Uri, prefix: &str, strip_prefix: bool) -> Stri
 }
 
 fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
-    let has_upgrade_header = req.headers().contains_key(UPGRADE);
-    if !has_upgrade_header {
+    let is_ws = req
+        .headers()
+        .get(UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().eq_ignore_ascii_case("websocket"))
+        .unwrap_or(false);
+    if !is_ws {
         return false;
     }
     req.headers()
         .get_all(CONNECTION)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .any(|s| s.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("upgrade")))
+        .any(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        })
 }
 
 async fn proxy_upstream(
@@ -423,15 +499,23 @@ async fn proxy_upstream(
         Err(_) => return text_response(StatusCode::BAD_REQUEST, "invalid rewritten URI\n"),
     };
 
-    let upstream_stream = match TcpStream::connect(upstream).await {
-        Ok(s) => s,
-        Err(e) => {
-            return text_response(
-                StatusCode::BAD_GATEWAY,
-                format!("boxpilot proxy: upstream {} unreachable: {}\n", upstream, e),
-            );
-        }
-    };
+    let upstream_stream =
+        match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(upstream))
+            .await
+            .unwrap_or_else(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "connect timeout",
+                ))
+            }) {
+            Ok(s) => s,
+            Err(e) => {
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("boxpilot proxy: upstream {} unreachable: {}\n", upstream, e),
+                );
+            }
+        };
 
     let io = TokioIo::new(upstream_stream);
     let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
@@ -439,7 +523,10 @@ async fn proxy_upstream(
         Err(e) => {
             return text_response(
                 StatusCode::BAD_GATEWAY,
-                format!("boxpilot proxy: handshake failed with {}: {}\n", upstream, e),
+                format!(
+                    "boxpilot proxy: handshake failed with {}: {}\n",
+                    upstream, e
+                ),
             );
         }
     };
@@ -464,10 +551,11 @@ async fn proxy_upstream(
         let client_upgrade = hyper::upgrade::on(&mut req);
         let (mut parts, body) = req.into_parts();
         parts.uri = new_uri;
+        strip_hop_by_hop(&mut parts.headers, true);
         set_forwarded_headers(&mut parts.headers, prefix, orig_host.as_deref(), peer_addr);
         let out_req = Request::from_parts(parts, body);
 
-        let mut upstream_res = match sender.send_request(out_req).await {
+        let mut upstream_res = match send_timed(&mut sender, out_req).await {
             Ok(r) => r,
             Err(e) => {
                 return text_response(
@@ -491,13 +579,12 @@ async fn proxy_upstream(
         }
 
         let (res_parts, res_body) = upstream_res.into_parts();
-        let boxed = res_body
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
-            .boxed();
+        let boxed = res_body.map_err(std::io::Error::other).boxed();
         Response::from_parts(res_parts, boxed)
     } else {
         let (mut parts, body) = req.into_parts();
         parts.uri = new_uri;
+        strip_hop_by_hop(&mut parts.headers, false);
         set_forwarded_headers(&mut parts.headers, prefix, orig_host.as_deref(), peer_addr);
         if !parts.headers.contains_key(HOST) {
             if let Ok(hv) = HeaderValue::from_str(upstream) {
@@ -506,12 +593,17 @@ async fn proxy_upstream(
         }
         let out_req = Request::from_parts(parts, body);
 
-        match sender.send_request(out_req).await {
+        match send_timed(&mut sender, out_req).await {
+            Ok(res) if res.status() == StatusCode::SWITCHING_PROTOCOLS => {
+                drop(res);
+                text_response(
+                    StatusCode::BAD_GATEWAY,
+                    "boxpilot proxy: unexpected upgrade from upstream\n",
+                )
+            }
             Ok(res) => {
                 let (res_parts, res_body) = res.into_parts();
-                let boxed = res_body
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
-                    .boxed();
+                let boxed = res_body.map_err(std::io::Error::other).boxed();
                 Response::from_parts(res_parts, boxed)
             }
             Err(e) => text_response(
@@ -519,6 +611,17 @@ async fn proxy_upstream(
                 format!("boxpilot proxy: upstream error from {}: {}\n", upstream, e),
             ),
         }
+    }
+}
+
+async fn send_timed(
+    sender: &mut hyper::client::conn::http1::SendRequest<Incoming>,
+    req: Request<Incoming>,
+) -> Result<Response<Incoming>, String> {
+    match tokio::time::timeout(UPSTREAM_RESPONSE_TIMEOUT, sender.send_request(req)).await {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("upstream response timeout".to_string()),
     }
 }
 
@@ -537,8 +640,12 @@ fn set_forwarded_headers(
         }
     }
     let ip_str = peer_addr.ip().to_string();
+    // Only trust an inbound X-Forwarded-For from a local front (e.g. cloudflared);
+    // direct remote clients cannot spoof it.
     let xff = match headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        Some(existing) if !existing.is_empty() => format!("{}, {}", existing, ip_str),
+        Some(existing) if !existing.is_empty() && peer_addr.ip().is_loopback() => {
+            format!("{}, {}", existing, ip_str)
+        }
         _ => ip_str,
     };
     if let Ok(hv) = HeaderValue::from_str(&xff) {
@@ -546,7 +653,11 @@ fn set_forwarded_headers(
     }
 }
 
-pub fn resolve_static_path(root: &Path, req_path: &str, prefix: &str) -> Result<PathBuf, StatusCode> {
+pub fn resolve_static_path(
+    root: &Path,
+    req_path: &str,
+    prefix: &str,
+) -> Result<PathBuf, StatusCode> {
     let rel_raw = if prefix == "/" {
         req_path
     } else {
@@ -561,7 +672,12 @@ pub fn resolve_static_path(root: &Path, req_path: &str, prefix: &str) -> Result<
     let mut target = root.to_path_buf();
     for comp in Path::new(trimmed).components() {
         match comp {
-            Component::Normal(part) => target.push(part),
+            Component::Normal(part) => {
+                if part.to_string_lossy().starts_with('.') {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                target.push(part)
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(StatusCode::FORBIDDEN);
@@ -608,6 +724,15 @@ async fn serve_static(
         _ => return text_response(StatusCode::NOT_FOUND, "404 Not Found\n"),
     };
 
+    // Symlink-escape guard: the real path must stay inside the real root.
+    match (
+        tokio::fs::canonicalize(root).await,
+        tokio::fs::canonicalize(&target).await,
+    ) {
+        (Ok(r), Ok(t)) if t.starts_with(&r) => {}
+        _ => return text_response(StatusCode::FORBIDDEN, "403 Forbidden\n"),
+    }
+
     let len = meta.len();
     let mime = mime_type_for_path(&target);
 
@@ -649,6 +774,7 @@ async fn serve_static(
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, mime)
         .header(CONTENT_LENGTH, len.to_string())
+        .header("x-content-type-options", "nosniff")
         .body(ReceiverBody { rx }.boxed())
         .unwrap()
 }
@@ -942,5 +1068,76 @@ mod tests {
             extract_supabase_apikey(&bearer_h, None, &valid).as_deref(),
             Some("anon-jwt")
         );
+    }
+
+    #[test]
+    fn test_key_is_valid_constant_time_semantics() {
+        let keys = vec!["abc123".to_string(), "zzz".to_string()];
+        assert!(key_is_valid(&keys, "abc123"));
+        assert!(key_is_valid(&keys, "zzz"));
+        assert!(!key_is_valid(&keys, "abc12"));
+        assert!(!key_is_valid(&keys, "abc1234"));
+        assert!(!key_is_valid(&keys, ""));
+        assert!(!key_is_valid(&[], "abc123"));
+    }
+
+    #[test]
+    fn test_strip_hop_by_hop_removes_connection_listed_headers() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "connection",
+            HeaderValue::from_static("keep-alive, X-Secret-Hop"),
+        );
+        h.insert("x-secret-hop", HeaderValue::from_static("1"));
+        h.insert("keep-alive", HeaderValue::from_static("timeout=5"));
+        h.insert("te", HeaderValue::from_static("trailers"));
+        h.insert("proxy-authorization", HeaderValue::from_static("x"));
+        h.insert("upgrade", HeaderValue::from_static("h2c"));
+        h.insert("x-keep", HeaderValue::from_static("yes"));
+        strip_hop_by_hop(&mut h, false);
+        for n in [
+            "connection",
+            "x-secret-hop",
+            "keep-alive",
+            "te",
+            "proxy-authorization",
+            "upgrade",
+        ] {
+            assert!(!h.contains_key(n), "{} should be stripped", n);
+        }
+        assert!(h.contains_key("x-keep"));
+
+        let mut w = HeaderMap::new();
+        w.insert("connection", HeaderValue::from_static("Upgrade"));
+        w.insert("upgrade", HeaderValue::from_static("websocket"));
+        strip_hop_by_hop(&mut w, true);
+        assert!(w.contains_key("upgrade"));
+    }
+
+    #[test]
+    fn test_static_blocks_dotfiles_and_symlink_escape() {
+        assert_eq!(
+            resolve_static_path(Path::new("/srv"), "/.env", "/").unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            resolve_static_path(Path::new("/srv"), "/a/.git/config", "/").unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        let base = std::env::temp_dir().join(format!("bp-sym-{}", std::process::id()));
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(base.join("secret.txt"), "top").unwrap();
+        std::os::unix::fs::symlink(base.join("secret.txt"), root.join("leak.txt")).unwrap();
+        std::fs::write(root.join("ok.txt"), "ok").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let leak = rt.block_on(serve_static(&Method::GET, "/leak.txt", "/", &root));
+        assert_eq!(leak.status(), StatusCode::FORBIDDEN);
+        let ok = rt.block_on(serve_static(&Method::GET, "/ok.txt", "/", &root));
+        assert_eq!(ok.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,0 +1,22 @@
+name: release
+on: { push: { tags: ["v*"] } }
+permissions: { contents: write }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, name: x86_64 }
+          - { target: aarch64-unknown-linux-musl, name: aarch64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "${{ matrix.target }}" }
+      - run: cargo install cargo-zigbuild --locked && pip install ziglang
+      - run: cargo zigbuild --release --target ${{ matrix.target }}
+      - run: |
+          cp target/${{ matrix.target }}/release/boxpilot boxpilot-linux-${{ matrix.name }}
+          sha256sum boxpilot-linux-${{ matrix.name }} > boxpilot-linux-${{ matrix.name }}.sha256
+      - uses: softprops/action-gh-release@v2
+        with: { files: "boxpilot-linux-*" }

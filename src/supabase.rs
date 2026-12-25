@@ -5,7 +5,7 @@ use crate::config::{
 };
 use crate::daemon::{ensure_daemon_running, is_daemon_running, send_request};
 use crate::protocol::{Request, ServiceStatus};
-use crate::tunnel::{ensure_cacert, fetch_to_file};
+use crate::tunnel::ensure_cacert;
 use anyhow::{Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -94,6 +94,20 @@ fn auth_bin_path(paths: &StatePaths) -> PathBuf {
     paths.bins_dir.join("supabase-auth")
 }
 
+fn postgrest_sha256() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "1503b44f19e306e1419360db2c3ad2cf114f4b5bab64b269b87ed1e9b7ee3d38",
+        _ => "b71a3d14938c9539d04080d14ecfb21bf2ee010feb8f20261abd38eabcaf2fac",
+    }
+}
+
+fn auth_sha256() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "a6726fcf961964d667cc27d7b7d259ed4af385b1d067f724a191a4b0129606b9",
+        _ => "99584134a45538a950f880ed53edc2a08164e08b1d5fd8c61afde968c856bb3f",
+    }
+}
+
 fn postgrest_download_url() -> Result<String> {
     match std::env::consts::ARCH {
         "x86_64" => Ok(format!(
@@ -120,6 +134,15 @@ fn auth_download_url() -> Result<String> {
         )),
         other => anyhow::bail!("unsupported architecture for supabase/auth: {}", other),
     }
+}
+
+/// Email auto-confirm is OFF by default (no SMTP => users cannot confirm).
+/// Opt in with `BOXPILOT_AUTOCONFIRM=1 boxpilot supabase up` for dev/demo use.
+fn autoconfirm_enabled() -> bool {
+    matches!(
+        std::env::var("BOXPILOT_AUTOCONFIRM").as_deref(),
+        Ok("1") | Ok("true")
+    )
 }
 
 pub fn random_alphanumeric(len: usize) -> Result<String> {
@@ -162,8 +185,8 @@ pub fn load_or_create_secrets(paths: &StatePaths) -> Result<SupabaseSecrets> {
     paths.ensure_dirs()?;
     let sp = secrets_path(paths);
     if sp.exists() {
-        let raw = fs::read_to_string(&sp)
-            .with_context(|| format!("failed to read {}", sp.display()))?;
+        let raw =
+            fs::read_to_string(&sp).with_context(|| format!("failed to read {}", sp.display()))?;
         let secrets: SupabaseSecrets = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse {}", sp.display()))?;
         return Ok(secrets);
@@ -207,7 +230,11 @@ fn write_secret_file(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn write_env_file(paths: &StatePaths, secrets: &SupabaseSecrets, api_url: &str) -> Result<PathBuf> {
+pub fn write_env_file(
+    paths: &StatePaths,
+    secrets: &SupabaseSecrets,
+    api_url: &str,
+) -> Result<PathBuf> {
     let ep = env_path(paths);
     let db_url = format!(
         "postgres://postgres:{}@127.0.0.1:{}/postgres",
@@ -236,8 +263,9 @@ pub fn extract_tar_xz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
         let mut reader = BufReader::new(xz_file);
         let mut tar_file = File::create(&tmp_tar)
             .with_context(|| format!("failed to create temp tar {}", tmp_tar.display()))?;
-        lzma_rs::xz_decompress(&mut reader, &mut tar_file)
-            .with_context(|| format!("failed to decompress xz archive {}", archive_path.display()))?;
+        lzma_rs::xz_decompress(&mut reader, &mut tar_file).with_context(|| {
+            format!("failed to decompress xz archive {}", archive_path.display())
+        })?;
         tar_file.flush()?;
     }
 
@@ -254,7 +282,10 @@ pub fn extract_tar_xz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
                     Component::Normal(p) => clean.push(p),
                     Component::CurDir => {}
                     Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                        anyhow::bail!("refusing unsafe archive entry path: {}", entry_path.display());
+                        anyhow::bail!(
+                            "refusing unsafe archive entry path: {}",
+                            entry_path.display()
+                        );
                     }
                 }
             }
@@ -296,18 +327,21 @@ fn find_postgres_bins() -> Option<(u32, PostgresBins)> {
             let postgres = bin_dir.join("postgres");
             let psql = bin_dir.join("psql");
             let pg_isready = bin_dir.join("pg_isready");
-            if initdb.exists() && postgres.exists() && psql.exists() && pg_isready.exists() {
-                if best.as_ref().map(|(bv, _)| ver >= *bv).unwrap_or(true) {
-                    best = Some((
-                        ver,
-                        PostgresBins {
-                            initdb,
-                            postgres,
-                            psql,
-                            pg_isready,
-                        },
-                    ));
-                }
+            if initdb.exists()
+                && postgres.exists()
+                && psql.exists()
+                && pg_isready.exists()
+                && best.as_ref().map(|(bv, _)| ver >= *bv).unwrap_or(true)
+            {
+                best = Some((
+                    ver,
+                    PostgresBins {
+                        initdb,
+                        postgres,
+                        psql,
+                        pg_isready,
+                    },
+                ));
             }
         }
     }
@@ -366,7 +400,10 @@ fn run_apt_install(pkgs: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn ensure_supabase_binaries(paths: &StatePaths, with_pgvector: bool) -> Result<(u32, PostgresBins, PathBuf)> {
+fn ensure_supabase_binaries(
+    paths: &StatePaths,
+    with_pgvector: bool,
+) -> Result<(u32, PostgresBins, PathBuf)> {
     paths.ensure_dirs()?;
     let cert_path = ensure_cacert(paths)?;
 
@@ -375,7 +412,9 @@ fn ensure_supabase_binaries(paths: &StatePaths, with_pgvector: bool) -> Result<(
         None => {
             let is_root = unsafe { libc::geteuid() == 0 };
             if is_root && Path::new("/usr/bin/apt-get").exists() {
-                eprintln!("installing PostgreSQL via apt-get (container-safe root sandbox mode)...");
+                eprintln!(
+                    "installing PostgreSQL via apt-get (container-safe root sandbox mode)..."
+                );
                 run_apt_install(&["postgresql", "postgresql-client"])?;
                 let (ver, bins) = find_postgres_bins()
                     .context("PostgreSQL binaries still not found after apt-get install")?;
@@ -385,7 +424,10 @@ fn ensure_supabase_binaries(paths: &StatePaths, with_pgvector: bool) -> Result<(
                     } else {
                         "postgresql-16-pgvector".to_string()
                     };
-                    eprintln!("attempting optional {} install for AI vector memory...", pkg);
+                    eprintln!(
+                        "attempting optional {} install for AI vector memory...",
+                        pkg
+                    );
                     let _ = Command::new("apt-get")
                         .env("DEBIAN_FRONTEND", "noninteractive")
                         .args([
@@ -415,7 +457,7 @@ fn ensure_supabase_binaries(paths: &StatePaths, with_pgvector: bool) -> Result<(
         let stage = paths.bins_dir.join(".postgrest-extract");
         let _ = fs::remove_dir_all(&stage);
         eprintln!("downloading PostgREST {} ...", POSTGREST_VERSION);
-        fetch_to_file(&url, &archive, None)?;
+        crate::tunnel::fetch_verified(&url, &archive, None, postgrest_sha256())?;
         extract_tar_xz(&archive, &stage)?;
         let extracted = stage.join("postgrest");
         if !extracted.exists() {
@@ -436,7 +478,7 @@ fn ensure_supabase_binaries(paths: &StatePaths, with_pgvector: bool) -> Result<(
         let stage = paths.bins_dir.join(".auth-extract");
         let _ = fs::remove_dir_all(&stage);
         eprintln!("downloading Supabase Auth {} ...", AUTH_VERSION);
-        fetch_to_file(&url, &archive, None)?;
+        crate::tunnel::fetch_verified(&url, &archive, None, auth_sha256())?;
         extract_tar_xz(&archive, &stage)?;
         let extracted_bin = stage.join("auth");
         if !extracted_bin.exists() {
@@ -697,16 +739,19 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
 
 CREATE SCHEMA IF NOT EXISTS auth AUTHORIZATION supabase_auth_admin;
 GRANT USAGE ON SCHEMA public, extensions, auth TO postgres, anon, authenticated, service_role, supabase_auth_admin;
-GRANT ALL ON SCHEMA public TO postgres, anon, authenticated, service_role;
+GRANT ALL ON SCHEMA public TO postgres, service_role;
 GRANT ALL PRIVILEGES ON SCHEMA auth TO supabase_auth_admin;
 
 ALTER USER supabase_auth_admin SET search_path = auth, public, extensions;
 ALTER ROLE anon SET statement_timeout = '3s';
 ALTER ROLE authenticated SET statement_timeout = '8s';
 
-ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON TABLES TO anon, authenticated, service_role;
-ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated, service_role;
-ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIONS TO anon, authenticated, service_role;
+-- Safer defaults: new tables/sequences are NOT exposed to anon automatically
+-- (grant explicitly + enable RLS), and new functions are not executable by PUBLIC/anon.
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON TABLES TO authenticated, service_role;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON SEQUENCES TO authenticated, service_role;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIONS TO service_role;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 "#,
         pw = db_password
     )
@@ -722,7 +767,10 @@ fn build_auth_env(
     let mut env = BTreeMap::new();
     env.insert("GOTRUE_API_HOST".into(), "127.0.0.1".into());
     env.insert("GOTRUE_API_PORT".into(), secrets.auth_port.to_string());
-    env.insert("API_EXTERNAL_URL".into(), format!("{}/auth/v1", api_url.trim_end_matches('/')));
+    env.insert(
+        "API_EXTERNAL_URL".into(),
+        format!("{}/auth/v1", api_url.trim_end_matches('/')),
+    );
     env.insert("GOTRUE_DB_DRIVER".into(), "postgres".into());
     env.insert(
         "GOTRUE_DB_DATABASE_URL".into(),
@@ -742,14 +790,34 @@ fn build_auth_env(
     env.insert("GOTRUE_SITE_URL".into(), site_url.to_string());
     env.insert("GOTRUE_JWT_ADMIN_ROLES".into(), "service_role".into());
     env.insert("GOTRUE_JWT_AUD".into(), "authenticated".into());
-    env.insert("GOTRUE_JWT_DEFAULT_GROUP_NAME".into(), "authenticated".into());
+    env.insert(
+        "GOTRUE_JWT_DEFAULT_GROUP_NAME".into(),
+        "authenticated".into(),
+    );
     env.insert("GOTRUE_JWT_EXP".into(), "3600".into());
     env.insert("GOTRUE_JWT_SECRET".into(), secrets.jwt_secret.clone());
-    env.insert("GOTRUE_JWT_ISSUER".into(), format!("{}/auth/v1", api_url.trim_end_matches('/')));
+    env.insert(
+        "GOTRUE_JWT_ISSUER".into(),
+        format!("{}/auth/v1", api_url.trim_end_matches('/')),
+    );
     env.insert("GOTRUE_EXTERNAL_EMAIL_ENABLED".into(), "true".into());
-    env.insert("GOTRUE_MAILER_AUTOCONFIRM".into(), "true".into());
-    env.insert("GOTRUE_EXTERNAL_ANONYMOUS_USERS_ENABLED".into(), "true".into());
-    env.insert("SSL_CERT_FILE".into(), cert_path.to_string_lossy().into_owned());
+    env.insert(
+        "GOTRUE_MAILER_AUTOCONFIRM".into(),
+        if autoconfirm_enabled() {
+            "true"
+        } else {
+            "false"
+        }
+        .into(),
+    );
+    env.insert(
+        "GOTRUE_EXTERNAL_ANONYMOUS_USERS_ENABLED".into(),
+        "false".into(),
+    );
+    env.insert(
+        "SSL_CERT_FILE".into(),
+        cert_path.to_string_lossy().into_owned(),
+    );
     env
 }
 
@@ -764,7 +832,10 @@ fn build_rest_env(secrets: &SupabaseSecrets) -> BTreeMap<String, String> {
     );
     env.insert("PGRST_DB_SCHEMAS".into(), "public".into());
     env.insert("PGRST_DB_ANON_ROLE".into(), "anon".into());
-    env.insert("PGRST_DB_EXTRA_SEARCH_PATH".into(), "public,extensions".into());
+    env.insert(
+        "PGRST_DB_EXTRA_SEARCH_PATH".into(),
+        "public,extensions".into(),
+    );
     env.insert("PGRST_DB_MAX_ROWS".into(), "1000".into());
     env.insert("PGRST_DB_POOL".into(), "10".into());
     env.insert("PGRST_JWT_SECRET".into(), secrets.jwt_secret.clone());
@@ -792,7 +863,7 @@ pub fn supabase_up(
     // Register and start PostgreSQL first.
     let db_cmd = if layout.as_postgres_user {
         format!(
-            "mkdir -p '{sock}' && chown postgres:postgres '{sock}' && chmod 755 '{sock}' && exec su -s /bin/sh postgres -c \"exec '{pg}' -D '{data}'\"",
+            "[ ! -L '{sock}' ] && mkdir -p '{sock}' && chown postgres:postgres '{sock}' && chmod 755 '{sock}' && exec su -s /bin/sh postgres -c \"exec '{pg}' -D '{data}'\"",
             sock = layout.sock_dir.display(),
             pg = pg_bins.postgres.display(),
             data = layout.pgdata.display()
@@ -828,7 +899,10 @@ pub fn supabase_up(
             name: DB_SERVICE.to_string(),
         },
     )?;
-    eprintln!("waiting for PostgreSQL on 127.0.0.1:{} ...", secrets.pg_port);
+    eprintln!(
+        "waiting for PostgreSQL on 127.0.0.1:{} ...",
+        secrets.pg_port
+    );
     wait_for_pg_ready(&pg_bins, secrets.pg_port, 25)?;
 
     // Idempotent role/schema bootstrap.
@@ -880,7 +954,10 @@ NOTIFY pgrst, 'reload schema';
     cfg.services.insert(
         AUTH_SERVICE.to_string(),
         ServiceConfig {
-            command: build_command_string(&[auth_bin.to_string_lossy().into_owned(), "serve".into()]),
+            command: build_command_string(&[
+                auth_bin.to_string_lossy().into_owned(),
+                "serve".into(),
+            ]),
             cwd: None,
             env: auth_env,
             restart: RestartPolicy::Always,
@@ -953,8 +1030,18 @@ NOTIFY pgrst, 'reload schema';
     println!("=== Supabase Core ready (Docker-free!) ===");
     println!("SUPABASE_URL     : {}", api_url);
     println!("ENV FILE (0600)  : {}", env_file.display());
-    println!("pgvector         : {}", if pgvector_ok { "enabled" } else { "unavailable" });
-    println!("Gateway routes   : /rest/v1 -> 127.0.0.1:{}, /auth/v1 -> 127.0.0.1:{}", secrets.rest_port, secrets.auth_port);
+    println!(
+        "pgvector         : {}",
+        if pgvector_ok {
+            "enabled"
+        } else {
+            "unavailable"
+        }
+    );
+    println!(
+        "Gateway routes   : /rest/v1 -> 127.0.0.1:{}, /auth/v1 -> 127.0.0.1:{}",
+        secrets.rest_port, secrets.auth_port
+    );
     println!("\nPrint keys for your app with: boxpilot supabase keys --env");
     Ok(())
 }
@@ -990,9 +1077,14 @@ pub fn supabase_status(paths: &StatePaths) -> Result<()> {
             println!("{:<16} stopped", name);
         }
     }
-    println!("Total Supabase RSS: {:.1} MiB", total_rss as f64 / (1024.0 * 1024.0));
+    println!(
+        "Total Supabase RSS: {:.1} MiB",
+        total_rss as f64 / (1024.0 * 1024.0)
+    );
 
-    if let (Some((_v, pg_bins)), Ok(secrets)) = (find_postgres_bins(), load_or_create_secrets_readonly(paths)) {
+    if let (Some((_v, pg_bins)), Ok(secrets)) =
+        (find_postgres_bins(), load_or_create_secrets_readonly(paths))
+    {
         let layout = PgLayout::resolve(paths);
         let pgv = run_psql_sql(
             &pg_bins,
@@ -1002,7 +1094,10 @@ pub fn supabase_status(paths: &StatePaths) -> Result<()> {
             false,
         )
         .unwrap_or(false);
-        println!("pgvector          : {}", if pgv { "installed" } else { "not installed" });
+        println!(
+            "pgvector          : {}",
+            if pgv { "installed" } else { "not installed" }
+        );
     }
 
     if let Ok(cfg) = load_config(&paths.config) {
@@ -1015,8 +1110,12 @@ pub fn supabase_status(paths: &StatePaths) -> Result<()> {
 
 fn load_or_create_secrets_readonly(paths: &StatePaths) -> Result<SupabaseSecrets> {
     let sp = secrets_path(paths);
-    let raw = fs::read_to_string(&sp)
-        .with_context(|| format!("Supabase not initialized ({} missing); run `boxpilot supabase up`", sp.display()))?;
+    let raw = fs::read_to_string(&sp).with_context(|| {
+        format!(
+            "Supabase not initialized ({} missing); run `boxpilot supabase up`",
+            sp.display()
+        )
+    })?;
     Ok(serde_json::from_str(&raw)?)
 }
 
@@ -1052,7 +1151,11 @@ pub fn supabase_keys(paths: &StatePaths, env_fmt: bool, json_fmt: bool) -> Resul
     Ok(())
 }
 
-pub fn supabase_sql(paths: &StatePaths, query: Option<String>, file: Option<PathBuf>) -> Result<()> {
+pub fn supabase_sql(
+    paths: &StatePaths,
+    query: Option<String>,
+    file: Option<PathBuf>,
+) -> Result<()> {
     let (_v, pg_bins) = find_postgres_bins().context("PostgreSQL binaries not found")?;
     let secrets = load_or_create_secrets_readonly(paths)?;
     let layout = PgLayout::resolve(paths);

@@ -55,14 +55,26 @@ impl StatePaths {
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            let _ = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&self.home);
+            let _ = fs::set_permissions(&self.home, fs::Permissions::from_mode(0o700));
+        }
         fs::create_dir_all(&self.logs_dir)
             .with_context(|| format!("failed to create state dir {}", self.logs_dir.display()))?;
         fs::create_dir_all(&self.bins_dir)
             .with_context(|| format!("failed to create bin dir {}", self.bins_dir.display()))?;
         fs::create_dir_all(&self.certs_dir)
             .with_context(|| format!("failed to create certs dir {}", self.certs_dir.display()))?;
-        fs::create_dir_all(&self.supabase_dir)
-            .with_context(|| format!("failed to create supabase dir {}", self.supabase_dir.display()))?;
+        fs::create_dir_all(&self.supabase_dir).with_context(|| {
+            format!(
+                "failed to create supabase dir {}",
+                self.supabase_dir.display()
+            )
+        })?;
         Ok(())
     }
 
@@ -84,7 +96,7 @@ pub struct Config {
 }
 
 fn default_proxy_listen() -> String {
-    "0.0.0.0:18080".to_string()
+    "127.0.0.1:18080".to_string()
 }
 
 fn default_true() -> bool {
@@ -176,7 +188,19 @@ pub fn save_config(path: &Path, cfg: &Config) -> Result<()> {
     }
     let content = toml::to_string_pretty(cfg).context("failed to serialize config to TOML")?;
     let tmp = path.with_extension("toml.tmp");
-    fs::write(&tmp, content).with_context(|| format!("failed to write {}", tmp.display()))?;
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("failed to write {}", tmp.display()))?;
+        f.write_all(content.as_bytes())
+            .with_context(|| format!("failed to write {}", tmp.display()))?;
+    }
     fs::rename(&tmp, path)
         .with_context(|| format!("failed to rename {} to {}", tmp.display(), path.display()))?;
     Ok(())
@@ -209,9 +233,7 @@ pub fn normalize_route_prefix(prefix: &str) -> Result<String> {
     if !trimmed.starts_with('/') {
         anyhow::bail!("route prefix '{}' must start with '/'", prefix);
     }
-    if trimmed.contains('?')
-        || trimmed.contains('#')
-        || trimmed.chars().any(|c| c.is_whitespace())
+    if trimmed.contains('?') || trimmed.contains('#') || trimmed.chars().any(|c| c.is_whitespace())
     {
         anyhow::bail!(
             "route prefix '{}' must not contain whitespace, '?', or '#'",
@@ -245,9 +267,12 @@ pub fn normalize_upstream_addr(upstream: &str) -> Result<String> {
             upstream
         );
     }
-    let (host, port_str) = host_port
-        .rsplit_once(':')
-        .with_context(|| format!("upstream '{}' must include a port (e.g. 127.0.0.1:3000)", upstream))?;
+    let (host, port_str) = host_port.rsplit_once(':').with_context(|| {
+        format!(
+            "upstream '{}' must include a port (e.g. 127.0.0.1:3000)",
+            upstream
+        )
+    })?;
     if host.is_empty() {
         anyhow::bail!("upstream '{}' is missing a host", upstream);
     }
@@ -285,7 +310,7 @@ pub fn sample_config_toml() -> &'static str {
 
 [proxy]
 enabled = false
-listen = "0.0.0.0:18080"
+listen = "127.0.0.1:18080"
 
 # [proxy.routes."/game"]
 # static_dir = "/root/my-game"

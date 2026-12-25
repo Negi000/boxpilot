@@ -100,7 +100,11 @@ supabase_apikey_auth = true
         .args(["up"])
         .output()
         .unwrap();
-    assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stderr));
+    assert!(
+        up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
 
     // 1. CORS OPTIONS preflight
     let opt = send_raw(

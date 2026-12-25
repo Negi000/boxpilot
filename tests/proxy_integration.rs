@@ -101,7 +101,11 @@ fn test_proxy_portal_static_traversal_http_and_websocket_upgrade() {
         .args(["proxy", "enable", "--listen", &proxy_addr])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Mount static browser game route and HTTP/WS upstream route.
     let out = Command::new(bin)
@@ -115,7 +119,11 @@ fn test_proxy_portal_static_traversal_http_and_websocket_upgrade() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let out = Command::new(bin)
         .env("BOXPILOT_HOME", &home)
@@ -128,7 +136,11 @@ fn test_proxy_portal_static_traversal_http_and_websocket_upgrade() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // 1. Health endpoint
     let health = http_get_raw(&proxy_addr, "/__boxpilot/health");
@@ -154,7 +166,9 @@ fn test_proxy_portal_static_traversal_http_and_websocket_upgrade() {
     // 5. Static .wasm MIME type
     let wasm = http_get_raw(&proxy_addr, "/game/engine.wasm");
     assert!(wasm.starts_with("HTTP/1.1 200"));
-    assert!(wasm.to_ascii_lowercase().contains("content-type: application/wasm"));
+    assert!(wasm
+        .to_ascii_lowercase()
+        .contains("content-type: application/wasm"));
 
     // 6. Path traversal blocked (403)
     let trav = http_get_raw(&proxy_addr, "/game/../boxpilot.toml");
