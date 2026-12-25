@@ -1,0 +1,829 @@
+use crate::config::{
+    load_config, normalize_unit_name, sample_config_toml, save_config, validate_service_name,
+    RestartPolicy, ServiceConfig, StatePaths,
+};
+use crate::daemon::{ensure_daemon_running, is_daemon_running, run_daemon, send_request};
+use crate::doctor::{self, format_bytes};
+use crate::protocol::{Request, ServiceStatus};
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::net::TcpStream;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const AUTOSTART_BEGIN: &str = "# >>> boxpilot autostart >>>";
+const AUTOSTART_END: &str = "# <<< boxpilot autostart <<<";
+
+#[derive(Parser)]
+#[command(
+    name = "boxpilot",
+    version,
+    about = "Rootless process supervisor & single-port reverse proxy for restricted Linux sandboxes and VPS"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand)]
+pub enum Commands {
+    /// Inspect OS, cgroup v2 quotas, sandbox capabilities, and listening TCP ports
+    Doctor {
+        /// Output diagnostics as pretty JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a sample boxpilot.toml if it does not already exist
+    Init {
+        /// Custom config file path
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+    },
+    /// Ensure daemon is running, reload config, and start autostart services
+    Up {
+        /// Wait until services with health_port accept TCP connections
+        #[arg(long)]
+        wait_ready: bool,
+        /// Readiness timeout in seconds
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+    },
+    /// Register and start a supervised service
+    Run {
+        /// Service name
+        name: String,
+        /// Working directory
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Restart policy
+        #[arg(long, value_enum, default_value_t = RestartPolicy::Always)]
+        restart: RestartPolicy,
+        /// Optional TCP port to check for readiness
+        #[arg(long)]
+        health_port: Option<u16>,
+        /// Environment variable (KEY=VALUE), repeatable
+        #[arg(long = "env")]
+        envs: Vec<String>,
+        /// Wait until health_port accepts TCP connections
+        #[arg(long)]
+        wait_ready: bool,
+        /// Readiness timeout in seconds
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+        /// Command to run (after --)
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Show status of all supervised services
+    #[command(visible_alias = "ps")]
+    Status {
+        /// Output status as pretty JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a configured service
+    Start {
+        name: String,
+        #[arg(long)]
+        wait_ready: bool,
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+    },
+    /// Stop a running service
+    Stop { name: String },
+    /// Restart a service
+    Restart {
+        name: String,
+        #[arg(long)]
+        wait_ready: bool,
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+    },
+    /// Stop and remove a service from boxpilot.toml
+    Rm { name: String },
+    /// View service logs
+    Logs {
+        name: String,
+        /// Number of trailing lines to show
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+        /// Follow new log lines
+        #[arg(short = 'f', long)]
+        follow: bool,
+    },
+    /// Stop all services and shut down the daemon
+    Down,
+    /// Configure automatic `boxpilot up` on login shell startup (~/.profile)
+    Autostart {
+        #[arg(long, conflicts_with_all = ["disable", "status"])]
+        enable: bool,
+        #[arg(long, conflicts_with_all = ["enable", "status"])]
+        disable: bool,
+        #[arg(long, conflicts_with_all = ["enable", "disable"])]
+        status: bool,
+    },
+    /// Install non-systemd compatibility symlinks (e.g. /usr/local/bin/systemctl)
+    InstallShims,
+    /// Internal background daemon entrypoint
+    #[command(hide = true)]
+    DaemonRun,
+}
+
+pub fn run_entrypoint() -> Result<()> {
+    let argv0 = std::env::args().next().unwrap_or_default();
+    let prog_name = Path::new(&argv0)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("boxpilot");
+
+    if prog_name == "systemctl" {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let code = run_systemctl_shim(&args)?;
+        std::process::exit(code);
+    }
+
+    let cli = Cli::parse();
+    let paths = StatePaths::resolve();
+
+    match cli.command {
+        Commands::Doctor { json } => {
+            let report = doctor::collect_report();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", doctor::format_report(&report));
+            }
+        }
+        Commands::Init { config } => {
+            let path = config.unwrap_or_else(|| paths.config.clone());
+            if path.exists() {
+                println!("config already exists: {}", path.display());
+            } else {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&path, sample_config_toml())?;
+                println!("created sample config: {}", path.display());
+            }
+        }
+        Commands::Up {
+            wait_ready,
+            timeout_secs,
+        } => {
+            ensure_daemon_running(&paths)?;
+            let resp = send_request(&paths, &Request::Reload)?;
+            if !resp.ok {
+                anyhow::bail!("{}", resp.message);
+            }
+            println!("{}", resp.message);
+            if wait_ready {
+                let status_resp = send_request(&paths, &Request::Status)?;
+                if let Some(svcs) = status_resp.services {
+                    wait_for_ports(&svcs, None, timeout_secs)?;
+                }
+            }
+        }
+        Commands::Run {
+            name,
+            cwd,
+            restart,
+            health_port,
+            envs,
+            wait_ready,
+            timeout_secs,
+            command,
+        } => {
+            validate_service_name(&name)?;
+            let cmd_str = build_command_string(&command);
+            let mut env_map = BTreeMap::new();
+            for item in envs {
+                let (k, v) = item
+                    .split_once('=')
+                    .with_context(|| format!("invalid --env '{}': expected KEY=VALUE", item))?;
+                env_map.insert(k.to_string(), v.to_string());
+            }
+
+            paths.ensure_dirs()?;
+            let mut cfg = load_config(&paths.config)?;
+            cfg.services.insert(
+                name.clone(),
+                ServiceConfig {
+                    command: cmd_str,
+                    cwd,
+                    env: env_map,
+                    restart,
+                    restart_delay_ms: 2000,
+                    autostart: true,
+                    health_port,
+                },
+            );
+            save_config(&paths.config, &cfg)?;
+
+            ensure_daemon_running(&paths)?;
+            let resp = send_request(&paths, &Request::Start { name: name.clone() })?;
+            if !resp.ok {
+                anyhow::bail!("{}", resp.message);
+            }
+            println!("{}", resp.message);
+            if wait_ready {
+                let status_resp = send_request(&paths, &Request::Status)?;
+                if let Some(svcs) = status_resp.services {
+                    wait_for_ports(&svcs, Some(&name), timeout_secs)?;
+                }
+            }
+        }
+        Commands::Status { json } => {
+            let services = if is_daemon_running(&paths) {
+                let resp = send_request(&paths, &Request::Status)?;
+                resp.services.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&services)?);
+            } else {
+                print_status_table(&services, is_daemon_running(&paths));
+            }
+        }
+        Commands::Start {
+            name,
+            wait_ready,
+            timeout_secs,
+        } => {
+            let name = normalize_unit_name(&name);
+            ensure_daemon_running(&paths)?;
+            let resp = send_request(&paths, &Request::Start { name: name.clone() })?;
+            if !resp.ok {
+                anyhow::bail!("{}", resp.message);
+            }
+            println!("{}", resp.message);
+            if wait_ready {
+                let status_resp = send_request(&paths, &Request::Status)?;
+                if let Some(svcs) = status_resp.services {
+                    wait_for_ports(&svcs, Some(&name), timeout_secs)?;
+                }
+            }
+        }
+        Commands::Stop { name } => {
+            let name = normalize_unit_name(&name);
+            if !is_daemon_running(&paths) {
+                println!("daemon is not running");
+                return Ok(());
+            }
+            let resp = send_request(&paths, &Request::Stop { name })?;
+            if !resp.ok {
+                anyhow::bail!("{}", resp.message);
+            }
+            println!("{}", resp.message);
+        }
+        Commands::Restart {
+            name,
+            wait_ready,
+            timeout_secs,
+        } => {
+            let name = normalize_unit_name(&name);
+            ensure_daemon_running(&paths)?;
+            let resp = send_request(&paths, &Request::Restart { name: name.clone() })?;
+            if !resp.ok {
+                anyhow::bail!("{}", resp.message);
+            }
+            println!("{}", resp.message);
+            if wait_ready {
+                let status_resp = send_request(&paths, &Request::Status)?;
+                if let Some(svcs) = status_resp.services {
+                    wait_for_ports(&svcs, Some(&name), timeout_secs)?;
+                }
+            }
+        }
+        Commands::Rm { name } => {
+            let name = normalize_unit_name(&name);
+            if is_daemon_running(&paths) {
+                let resp = send_request(&paths, &Request::Remove { name: name.clone() })?;
+                if !resp.ok {
+                    anyhow::bail!("{}", resp.message);
+                }
+                println!("{}", resp.message);
+            }
+            let mut cfg = load_config(&paths.config)?;
+            if cfg.services.remove(&name).is_some() {
+                save_config(&paths.config, &cfg)?;
+                println!("removed '{}' from {}", name, paths.config.display());
+            } else {
+                println!("service '{}' not in {}", name, paths.config.display());
+            }
+        }
+        Commands::Logs {
+            name,
+            lines,
+            follow,
+        } => {
+            let name = normalize_unit_name(&name);
+            let log_path = paths.service_log(&name);
+            show_logs(&log_path, lines, follow)?;
+        }
+        Commands::Down => {
+            if !is_daemon_running(&paths) {
+                println!("boxpilot daemon is not running");
+                return Ok(());
+            }
+            let resp = send_request(&paths, &Request::Shutdown)?;
+            if !resp.ok {
+                anyhow::bail!("{}", resp.message);
+            }
+            println!("{}", resp.message);
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline && is_daemon_running(&paths) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        Commands::Autostart {
+            enable,
+            disable,
+            status,
+        } => {
+            let profile = profile_path()?;
+            if enable {
+                set_autostart(&profile, true)?;
+                println!("enabled boxpilot autostart in {}", profile.display());
+            } else if disable {
+                set_autostart(&profile, false)?;
+                println!("disabled boxpilot autostart in {}", profile.display());
+            } else {
+                let _ = status;
+                let enabled = is_autostart_enabled(&profile);
+                println!(
+                    "autostart: {} ({})",
+                    if enabled { "enabled" } else { "disabled" },
+                    profile.display()
+                );
+            }
+        }
+        Commands::InstallShims => {
+            install_shims()?;
+        }
+        Commands::DaemonRun => {
+            run_daemon(paths)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn run_systemctl_shim(args: &[String]) -> Result<i32> {
+    let paths = StatePaths::resolve();
+
+    // Filter out simple flags like --no-pager / -q for compatibility.
+    let mut positional: Vec<&str> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--version" => {
+                println!("boxpilot systemctl-compat {}", env!("CARGO_PKG_VERSION"));
+                return Ok(0);
+            }
+            "--no-pager" | "--quiet" | "-q" | "--plain" | "--no-legend" => {}
+            _ if arg.starts_with('-') => {}
+            other => positional.push(other),
+        }
+    }
+
+    let cmd = positional.first().copied().unwrap_or("list-units");
+    match cmd {
+        "start" => {
+            let unit = match positional.get(1) {
+                Some(u) => normalize_unit_name(u),
+                None => {
+                    eprintln!("systemctl (boxpilot): missing unit name");
+                    return Ok(1);
+                }
+            };
+            ensure_daemon_running(&paths)?;
+            let resp = send_request(&paths, &Request::Start { name: unit })?;
+            if resp.ok {
+                println!("{}", resp.message);
+                Ok(0)
+            } else {
+                eprintln!("{}", resp.message);
+                Ok(1)
+            }
+        }
+        "stop" => {
+            let unit = match positional.get(1) {
+                Some(u) => normalize_unit_name(u),
+                None => {
+                    eprintln!("systemctl (boxpilot): missing unit name");
+                    return Ok(1);
+                }
+            };
+            if !is_daemon_running(&paths) {
+                return Ok(0);
+            }
+            let resp = send_request(&paths, &Request::Stop { name: unit })?;
+            if resp.ok {
+                println!("{}", resp.message);
+                Ok(0)
+            } else {
+                eprintln!("{}", resp.message);
+                Ok(1)
+            }
+        }
+        "restart" => {
+            let unit = match positional.get(1) {
+                Some(u) => normalize_unit_name(u),
+                None => {
+                    eprintln!("systemctl (boxpilot): missing unit name");
+                    return Ok(1);
+                }
+            };
+            ensure_daemon_running(&paths)?;
+            let resp = send_request(&paths, &Request::Restart { name: unit })?;
+            if resp.ok {
+                println!("{}", resp.message);
+                Ok(0)
+            } else {
+                eprintln!("{}", resp.message);
+                Ok(1)
+            }
+        }
+        "daemon-reload" => {
+            ensure_daemon_running(&paths)?;
+            let resp = send_request(&paths, &Request::Reload)?;
+            if resp.ok {
+                println!("{}", resp.message);
+                Ok(0)
+            } else {
+                eprintln!("{}", resp.message);
+                Ok(1)
+            }
+        }
+        "is-active" => {
+            let unit = match positional.get(1) {
+                Some(u) => normalize_unit_name(u),
+                None => {
+                    println!("inactive");
+                    return Ok(3);
+                }
+            };
+            if !is_daemon_running(&paths) {
+                println!("inactive");
+                return Ok(3);
+            }
+            let resp = send_request(&paths, &Request::Status)?;
+            let active = resp
+                .services
+                .unwrap_or_default()
+                .iter()
+                .any(|s| s.name == unit && s.state == "running");
+            if active {
+                println!("active");
+                Ok(0)
+            } else {
+                println!("inactive");
+                Ok(3)
+            }
+        }
+        "status" => {
+            let running = is_daemon_running(&paths);
+            let svcs = if running {
+                send_request(&paths, &Request::Status)?
+                    .services
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if let Some(raw_unit) = positional.get(1) {
+                let unit = normalize_unit_name(raw_unit);
+                if let Some(svc) = svcs.iter().find(|s| s.name == unit) {
+                    print_systemctl_unit(svc);
+                    Ok(if svc.state == "running" { 0 } else { 3 })
+                } else {
+                    eprintln!("Unit {}.service could not be found.", unit);
+                    Ok(4)
+                }
+            } else {
+                print_status_table(&svcs, running);
+                Ok(if running { 0 } else { 3 })
+            }
+        }
+        "list-units" => {
+            let running = is_daemon_running(&paths);
+            let svcs = if running {
+                send_request(&paths, &Request::Status)?
+                    .services
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            print_status_table(&svcs, running);
+            Ok(0)
+        }
+        other => {
+            eprintln!("systemctl (boxpilot): unsupported subcommand '{}'", other);
+            Ok(1)
+        }
+    }
+}
+
+fn print_systemctl_unit(svc: &ServiceStatus) {
+    let active_label = match svc.state.as_str() {
+        "running" => "active (running)",
+        "backoff" => "activating (auto-restart)",
+        "stopped" => "inactive (dead)",
+        "exited" => "inactive (exited)",
+        other => other,
+    };
+    println!("● {}.service - managed by boxpilot", svc.name);
+    println!("   Active: {}", active_label);
+    if let Some(pid) = svc.pid {
+        println!(" Main PID: {}", pid);
+    }
+    if let Some(rss) = svc.rss_bytes {
+        println!("   Memory: {}", format_bytes(rss));
+    }
+    println!(" Restarts: {}", svc.restarts);
+    if let Some(code) = svc.last_exit_code {
+        println!("Last Exit: {}", code);
+    }
+    println!("  Command: {}", svc.command);
+}
+
+fn print_status_table(services: &[ServiceStatus], daemon_up: bool) {
+    if !daemon_up {
+        println!("boxpilot daemon is not running.");
+        return;
+    }
+    if services.is_empty() {
+        println!("No services registered. Use `boxpilot run <name> -- <cmd>` to add one.");
+        return;
+    }
+    println!(
+        "{:<18} {:<10} {:<8} {:<9} {:<9} {:<12} {:<6}",
+        "NAME", "STATE", "PID", "UPTIME", "RESTARTS", "MEMORY", "PORT"
+    );
+    for s in services {
+        let pid = s
+            .pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let uptime = s
+            .uptime_secs
+            .map(format_uptime)
+            .unwrap_or_else(|| "-".to_string());
+        let mem = s
+            .rss_bytes
+            .map(|b| format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0)))
+            .unwrap_or_else(|| "-".to_string());
+        let port = s
+            .health_port
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        println!(
+            "{:<18} {:<10} {:<8} {:<9} {:<9} {:<12} {:<6}",
+            s.name, s.state, pid, uptime, s.restarts, mem, port
+        );
+    }
+}
+
+fn format_uptime(secs: u64) -> String {
+    if secs < 60 {
+        format!("{}s", secs)
+    } else if secs < 3600 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn wait_for_ports(
+    services: &[ServiceStatus],
+    filter_name: Option<&str>,
+    timeout_secs: u64,
+) -> Result<()> {
+    let ports: Vec<(String, u16)> = services
+        .iter()
+        .filter(|s| filter_name.map(|n| s.name == n).unwrap_or(true))
+        .filter_map(|s| s.health_port.map(|p| (s.name.clone(), p)))
+        .collect();
+    if ports.is_empty() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    for (name, port) in ports {
+        loop {
+            if TcpStream::connect_timeout(
+                &format!("127.0.0.1:{}", port).parse()?,
+                Duration::from_millis(250),
+            )
+            .is_ok()
+            {
+                println!("ready: {} (127.0.0.1:{})", name, port);
+                break;
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!("timed out waiting for '{}' on port {}", name, port);
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    Ok(())
+}
+
+fn show_logs(log_path: &Path, lines: usize, follow: bool) -> Result<()> {
+    if !log_path.exists() {
+        println!("(no log file yet: {})", log_path.display());
+        if !follow {
+            return Ok(());
+        }
+        while !log_path.exists() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    let file = File::open(log_path)
+        .with_context(|| format!("failed to open {}", log_path.display()))?;
+    let reader = BufReader::new(&file);
+    let mut ring: Vec<String> = Vec::new();
+    for line in reader.lines() {
+        if let Ok(l) = line {
+            ring.push(l);
+        }
+    }
+    let start = ring.len().saturating_sub(lines);
+    for line in &ring[start..] {
+        println!("{}", line);
+    }
+
+    if !follow {
+        return Ok(());
+    }
+
+    let mut pos = fs::metadata(log_path).map(|m| m.len()).unwrap_or(0);
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let len = match fs::metadata(log_path) {
+            Ok(m) => m.len(),
+            Err(_) => continue,
+        };
+        if len < pos {
+            // File rotated or truncated.
+            pos = 0;
+        }
+        if len > pos {
+            let mut f = File::open(log_path)?;
+            f.seek(SeekFrom::Start(pos))?;
+            let mut buf = String::new();
+            let n = f.read_to_string(&mut buf)?;
+            if n > 0 {
+                print!("{}", buf);
+                pos += n as u64;
+            }
+        }
+    }
+}
+
+fn profile_path() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME environment variable is not set")?;
+    Ok(PathBuf::from(home).join(".profile"))
+}
+
+fn is_autostart_enabled(profile: &Path) -> bool {
+    fs::read_to_string(profile)
+        .map(|s| s.contains(AUTOSTART_BEGIN))
+        .unwrap_or(false)
+}
+
+fn set_autostart(profile: &Path, enable: bool) -> Result<()> {
+    let content = if profile.exists() {
+        fs::read_to_string(profile)?
+    } else {
+        String::new()
+    };
+
+    let stripped = strip_autostart_block(&content);
+    let new_content = if enable {
+        let exe = std::env::current_exe()
+            .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/boxpilot"));
+        let block = format!(
+            "\n{}\n{} up >/dev/null 2>&1 || true\n{}\n",
+            AUTOSTART_BEGIN,
+            exe.display(),
+            AUTOSTART_END
+        );
+        format!("{}{}", stripped.trim_end(), block)
+    } else {
+        stripped
+    };
+
+    fs::write(profile, new_content)
+        .with_context(|| format!("failed to write {}", profile.display()))?;
+    Ok(())
+}
+
+fn strip_autostart_block(content: &str) -> String {
+    let mut out = String::new();
+    let mut in_block = false;
+    for line in content.lines() {
+        if line.trim() == AUTOSTART_BEGIN {
+            in_block = true;
+            continue;
+        }
+        if line.trim() == AUTOSTART_END {
+            in_block = false;
+            continue;
+        }
+        if !in_block {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn install_shims() -> Result<()> {
+    if Path::new("/run/systemd/system").exists() {
+        anyhow::bail!(
+            "refusing to install systemctl shim: real systemd detected (/run/systemd/system exists)"
+        );
+    }
+    let exe = std::env::current_exe().context("failed to determine current executable path")?;
+    let target = Path::new("/usr/local/bin/systemctl");
+
+    if target.symlink_metadata().is_ok() {
+        let existing_link = fs::read_link(target).ok();
+        let points_to_boxpilot = existing_link
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|n| n == "boxpilot")
+            .unwrap_or(false);
+        if !points_to_boxpilot {
+            anyhow::bail!(
+                "refusing to overwrite existing {} (not a symlink to boxpilot)",
+                target.display()
+            );
+        }
+        fs::remove_file(target)?;
+    }
+
+    symlink(&exe, target).with_context(|| {
+        format!(
+            "failed to symlink {} -> {}",
+            target.display(),
+            exe.display()
+        )
+    })?;
+    println!("installed shim: {} -> {}", target.display(), exe.display());
+    Ok(())
+}
+
+pub fn build_command_string(args: &[String]) -> String {
+    if args.len() == 1 {
+        return args[0].clone();
+    }
+    args.iter()
+        .map(|a| sh_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sh_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '=' | '@' | '+')
+        })
+    {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\"'\"'"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_strip_autostart_block() {
+        let input = "export FOO=bar\n# >>> boxpilot autostart >>>\n/usr/local/bin/boxpilot up >/dev/null 2>&1 || true\n# <<< boxpilot autostart <<<\nexport BAZ=1\n";
+        assert_eq!(strip_autostart_block(input), "export FOO=bar\nexport BAZ=1\n");
+    }
+
+    #[test]
+    fn test_build_command_string() {
+        let single = vec!["node server.js".to_string()];
+        assert_eq!(build_command_string(&single), "node server.js");
+
+        let multi = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo \"hi $USER\"".to_string(),
+        ];
+        assert_eq!(
+            build_command_string(&multi),
+            "/bin/sh -c 'echo \"hi $USER\"'"
+        );
+    }
+}

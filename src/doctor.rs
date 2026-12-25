@@ -13,6 +13,8 @@ pub struct SystemReport {
     pub init_process: Option<String>,
     pub has_systemd: bool,
     pub has_docker: bool,
+    pub server_ip: Option<String>,
+    pub server_port: Option<String>,
     pub memory_cgroup_max_bytes: Option<u64>,
     pub memory_cgroup_current_bytes: Option<u64>,
     pub memory_host_total_bytes: Option<u64>,
@@ -24,9 +26,19 @@ pub struct SystemReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Capabilities {
+    pub effective_uid: u32,
+    pub cap_eff_hex: Option<String>,
+    pub tracer_pid: Option<u32>,
+    pub emulated_root_proot: bool,
     pub subreaper: bool,
     pub landlock_abi: Option<i32>,
     pub unprivileged_userns: String,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ProcStatusInfo {
+    pub cap_eff_hex: Option<String>,
+    pub tracer_pid: Option<u32>,
 }
 
 pub fn collect_report() -> SystemReport {
@@ -40,6 +52,9 @@ pub fn collect_report() -> SystemReport {
         .filter(|s| !s.is_empty());
     let has_systemd = Path::new("/run/systemd/system").exists();
     let has_docker = Path::new("/var/run/docker.sock").exists();
+
+    let server_ip = std::env::var("SERVER_IP").ok().filter(|s| !s.is_empty());
+    let server_port = std::env::var("SERVER_PORT").ok().filter(|s| !s.is_empty());
 
     let memory_cgroup_max_bytes = fs::read_to_string("/sys/fs/cgroup/memory.max")
         .ok()
@@ -55,6 +70,14 @@ pub fn collect_report() -> SystemReport {
         .ok()
         .and_then(|s| parse_cgroup_cpu_max(&s));
     let cpu_host_parallelism = std::thread::available_parallelism().ok().map(|n| n.get());
+
+    let effective_uid = unsafe { libc::geteuid() };
+    let proc_status = fs::read_to_string("/proc/self/status")
+        .ok()
+        .map(|s| parse_proc_status(&s))
+        .unwrap_or_default();
+    let emulated_root_proot =
+        effective_uid == 0 && proc_status.cap_eff_hex.as_deref() == Some("0000000000000000");
 
     let subreaper = probe_subreaper();
     let landlock_abi = probe_landlock_abi();
@@ -80,12 +103,18 @@ pub fn collect_report() -> SystemReport {
         init_process,
         has_systemd,
         has_docker,
+        server_ip,
+        server_port,
         memory_cgroup_max_bytes,
         memory_cgroup_current_bytes,
         memory_host_total_bytes,
         cpu_cgroup_max_cores,
         cpu_host_parallelism,
         capabilities: Capabilities {
+            effective_uid,
+            cap_eff_hex: proc_status.cap_eff_hex,
+            tracer_pid: proc_status.tracer_pid,
+            emulated_root_proot,
             subreaper,
             landlock_abi,
             unprivileged_userns,
@@ -111,12 +140,27 @@ pub fn format_report(r: &SystemReport) -> String {
     ));
     out.push_str(&format!(
         "systemd   : {}\n",
-        if r.has_systemd { "available" } else { "unavailable" }
+        if r.has_systemd {
+            "available"
+        } else {
+            "unavailable"
+        }
     ));
     out.push_str(&format!(
         "Docker    : {}\n",
-        if r.has_docker { "available (/var/run/docker.sock)" } else { "unavailable" }
+        if r.has_docker {
+            "available (/var/run/docker.sock)"
+        } else {
+            "unavailable"
+        }
     ));
+    if r.server_ip.is_some() || r.server_port.is_some() {
+        out.push_str(&format!(
+            "Panel Env : SERVER_IP={} SERVER_PORT={}\n",
+            r.server_ip.as_deref().unwrap_or("-"),
+            r.server_port.as_deref().unwrap_or("-")
+        ));
+    }
 
     out.push_str("\n--- Quotas (cgroup v2 vs host) ---\n");
     match r.memory_cgroup_max_bytes {
@@ -141,8 +185,35 @@ pub fn format_report(r: &SystemReport) -> String {
 
     out.push_str("\n--- Sandbox Capabilities ---\n");
     out.push_str(&format!(
+        "Effective UID          : {}\n",
+        r.capabilities.effective_uid
+    ));
+    out.push_str(&format!(
+        "CapEff                 : {}\n",
+        r.capabilities.cap_eff_hex.as_deref().unwrap_or("unknown")
+    ));
+    out.push_str(&format!(
+        "TracerPid              : {}\n",
+        r.capabilities
+            .tracer_pid
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    ));
+    out.push_str(&format!(
+        "Emulated root (proot)  : {}\n",
+        if r.capabilities.emulated_root_proot {
+            "yes (euid=0 with CapEff=0)"
+        } else {
+            "no"
+        }
+    ));
+    out.push_str(&format!(
         "PR_SET_CHILD_SUBREAPER : {}\n",
-        if r.capabilities.subreaper { "supported" } else { "unsupported" }
+        if r.capabilities.subreaper {
+            "supported"
+        } else {
+            "unsupported"
+        }
     ));
     match r.capabilities.landlock_abi {
         Some(abi) => out.push_str(&format!("Landlock LSM           : supported (ABI v{})\n", abi)),
@@ -157,14 +228,18 @@ pub fn format_report(r: &SystemReport) -> String {
     if r.listening_tcp_ports.is_empty() {
         out.push_str("(none detected)\n");
     } else {
-        let list: Vec<String> = r.listening_tcp_ports.iter().map(|p| p.to_string()).collect();
+        let list: Vec<String> = r
+            .listening_tcp_ports
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
         out.push_str(&format!("{}\n", list.join(", ")));
     }
 
     out
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub fn format_bytes(bytes: u64) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     if bytes as f64 >= GIB {
@@ -172,6 +247,23 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{:.1} MiB ({} bytes)", bytes as f64 / MIB, bytes)
     }
+}
+
+pub fn parse_proc_status(content: &str) -> ProcStatusInfo {
+    let mut info = ProcStatusInfo::default();
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("CapEff:") {
+            let val = rest.trim();
+            if !val.is_empty() {
+                info.cap_eff_hex = Some(val.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("TracerPid:") {
+            if let Ok(pid) = rest.trim().parse::<u32>() {
+                info.tracer_pid = Some(pid);
+            }
+        }
+    }
+    info
 }
 
 fn read_uname() -> (String, String, String) {
@@ -323,12 +415,25 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_proc_status() {
+        let sample = "\
+Name:\tboxpilot
+TracerPid:\t14
+CapInh:\t0000000000000000
+CapEff:\t0000000000000000
+";
+        let info = parse_proc_status(sample);
+        assert_eq!(info.cap_eff_hex.as_deref(), Some("0000000000000000"));
+        assert_eq!(info.tracer_pid, Some(14));
+    }
+
+    #[test]
     fn test_parse_proc_net_tcp_ports() {
         let sample = "\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1 0000000000000000 100 0 0 10 0
-   1: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12346 1 0000000000000000 100 0 0 10 0
-   2: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 12347 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00:00000000  1000        0 12346 1 0000000000000000 100 0 0 10 0
+   2: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00:00000000  1000        0 12347 1 0000000000000000 100 0 0 10 0
    3: 00000000000000000000000000000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12348 1 0000000000000000 100 0 0 10 0
 ";
         assert_eq!(parse_proc_net_tcp_ports(sample), vec![22, 3000, 8080]);
