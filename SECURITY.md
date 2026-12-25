@@ -1,7 +1,7 @@
 # Security Policy
 
 ## Reporting a vulnerability
-Please report privately via GitHub **Security Advisories** ("Report a vulnerability" on the repo's Security tab). Do not open public issues for vulnerabilities. We aim to acknowledge within 7 days.
+Please report privately via GitHub **Security Advisories** ("Report a vulnerability" on the repo's Security tab). Do not open public issues for vulnerabilities. This is a solo-maintained project; vulnerability reports are reviewed on a best-effort basis.
 
 ## Threat model
 - boxpilot runs as an unprivileged user; the **config file (`~/.boxpilot/boxpilot.toml`) is a trust boundary** — services run as `/bin/sh -c` commands from it. The state dir is created `0700`, config/logs/secrets `0600`, and the IPC socket `0600` with peer-uid checks.

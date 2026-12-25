@@ -6,20 +6,51 @@
 
 English | [日本語](README.md)
 
-**No Docker. No systemd. One 3.3 MB Rust binary for process supervision, HTTPS exposure, and a lightweight Supabase Core.**
+**No Docker. No systemd. One 3.7 MB Rust binary for rootless supervision, HTTPS exposure, and a minimal Docker-free Supabase-compatible core.**
 
-Built for restricted Linux sandboxes (Altare, Pterodactyl panels, `proot -0` containers) as well as regular lightweight VPS instances — bundling a rootless process supervisor, single-port reverse proxy, real-time TUI dashboard, Cloudflare Tunnel manager, and a **Docker-free Supabase Core**.
+An **early-stage (`v0.6.1`)** tool built for personal projects, restricted Linux sandboxes (Altare, Pterodactyl panels, `proot -0` containers), and small VPS instances.
 
 ![boxpilot TUI demo](docs/demo.svg)
 
 ## Key Features
-- **Single static binary (`musl`)**: Zero runtime dependencies (`v0.6.0`: ~`3.3 MB`), with built-in TLS, TUI, and `.tar.xz` extraction.
-- **Docker-free Supabase Core**: `boxpilot supabase up` launches **PostgreSQL (+ `pgvector`) + PostgREST (`/rest/v1`) + Supabase Auth (`/auth/v1`) + Kong-compatible API gateway** (CORS, `apikey` validation, `Authorization` fallback injection) with freshly generated HS256 `anon` / `service_role` keys.
-- **Rootless & non-PID-1 friendly**: Runs background services with auto-restart and process-group cleanup even without `systemd` or cgroup write access (including `proot -0` fake root).
-- **Single-port reverse proxy**: HTTP/1.1, SSE streaming, WebSocket upgrades, and static file serving (MIME detection, path-traversal, dotfile, and symlink-escape guards).
-- **Zero-extra-port HTTPS exposure**: `boxpilot tunnel start` downloads a CA bundle and SHA-256-verified `cloudflared` binary to expose your proxy via `trycloudflare.com` or a named tunnel (`--token`).
+- **Single static binary (`musl`)**: Zero runtime dependencies (`v0.6.1`: ~`3.7 MB` on `x86_64`). Keeps `panic = "unwind"` in release builds so a panic in one task cannot abort the supervisor daemon.
+- **Resilient rootless supervisor**: Works without `systemd` or cgroup write access (including `proot -0`). Includes exponential backoff, `max_restarts` limit transitioning to `failed` (not auto-restarted on unrelated reloads), runtime TCP health checks (`health_port`), graceful `SIGTERM` cleanup of surviving grandchildren (1s grace before `SIGKILL`), 5 MiB log rotation, and a basic `systemctl` shim.
+- **Minimal Docker-free Supabase-compatible core**: `boxpilot supabase up` launches **PostgreSQL (+ `pgvector`) + PostgREST (`/rest/v1`) + Supabase Auth (`/auth/v1`) + Kong-compatible API gateway** with CSPRNG-generated HS256 keys and automatic free-port fallback.
+- **Single-port reverse proxy**: HTTP/1.1, SSE, WebSocket upgrades, and static file serving (MIME detection, traversal/dotfile/symlink-escape guards, CRLF-safe redirects).
+- **Zero-extra-port HTTPS exposure**: `boxpilot tunnel start` fetches a CA bundle and SHA-256-verified `cloudflared` even on bare images without `curl` or `ca-certificates`.
 - **Real-time TUI dashboard**: `boxpilot top` (`ui` / `dash`) displays cgroup v2 memory/CPU limits, OOM kills, throttling, services, proxy/tunnel state, and live logs (`--once` snapshot for non-TTY use).
-- **`systemctl` shim**: Handles basic `start`/`stop`/`restart`/`status`/`is-active`/`daemon-reload` calls for existing scripts and AI agents.
+
+## Supabase Compatibility Scope (Important)
+
+This is a **minimal subset** of Supabase, not a drop-in replacement for the full self-hosted Docker stack.
+
+| Component | Status | Notes |
+| :--- | :---: | :--- |
+| PostgreSQL 16 (+ `pgvector`) | ✅ | Auto-install via `apt-get` on **Debian/Ubuntu only**. Pre-installed binaries on Alpine / Fedora / Rocky are auto-discovered. |
+| PostgREST (`/rest/v1`) | ✅ | Static binary fetched with SHA-256 verification |
+| Supabase Auth / GoTrue (`/auth/v1`) | ✅ | Binary & migrations fetched automatically; autoconfirm & anonymous sign-in OFF by default |
+| HS256 JWT (`anon` / `service_role`) | ✅ | Static JWT pair (Kong-compatible `apikey` check + Bearer injection) |
+| New API key format (`sb_publishable_*`, etc.) | ❌ | Not supported |
+| Storage | ❌ | Not supported |
+| Realtime | ❌ | Not supported |
+| Edge Functions | ❌ | Not supported |
+| Studio (web UI) | ❌ | Not supported (use `boxpilot supabase sql`) |
+
+## Comparison
+
+| Tool | No systemd | No Docker | Built-in Proxy / Tunnel | Supabase-compat core | Best fit |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **boxpilot** | ✅ | ✅ | ✅ | ✅ (minimal) | All-in-one supervision in restricted sandboxes & small VPSes |
+| `systemd` | ❌ | ✅ | ❌ | ❌ | Standard Linux host service management |
+| `supervisord` / `pm2` | ✅ | ✅ | ❌ | ❌ | Process supervision only |
+| Docker Compose + official Supabase | — | ❌ | △ | ✅ (full) | Production / full Supabase feature set |
+| PocketBase | ✅ | ✅ | ❌ (built-in TLS) | ❌ (custom SQLite API) | Lightweight single-binary BaaS |
+
+## When NOT to use boxpilot
+- You need **full production Supabase** (Storage, Realtime, Edge Functions, Studio, or `sb_publishable_*` keys).
+- You run multi-node or high-availability production clusters (use Docker / Kubernetes).
+- You need Windows or macOS support (Linux `x86_64` / `aarch64` `musl` only).
+- You require a battle-tested, long-lived project (`v0.6.1` is early-stage solo-maintained OSS).
 
 ## Install
 
@@ -40,7 +71,8 @@ cargo build --release --target x86_64-unknown-linux-musl
 # Diagnose OS, cgroup limits, proot/Landlock support, and listening ports
 boxpilot doctor
 
-# Launch Docker-free Supabase Core (auto-confirm is OFF by default)
+# Launch minimal Docker-free Supabase-compatible core
+# (Debian/Ubuntu auto-installs PostgreSQL; Alpine/Fedora/Rocky require pre-installing postgresql first)
 boxpilot supabase up
 # For dev/demo signup without SMTP:
 # BOXPILOT_AUTOCONFIRM=1 boxpilot supabase up
@@ -53,8 +85,8 @@ boxpilot supabase down           # keeps data and keys (--purge deletes everythi
 boxpilot top
 boxpilot top --once
 
-# Supervise a service
-boxpilot run my-ai --health-port 19001 --wait-ready -- ./start-ai.sh
+# Supervise a service (defaults: max_restarts=10, runtime health check every 10s)
+boxpilot run my-ai --health-port 19001 --max-restarts 10 --health-check-interval-secs 10 --wait-ready -- ./start-ai.sh
 
 # Single-port reverse proxy (binds 127.0.0.1:18080 by default)
 boxpilot proxy route /game --static-dir ./dist-game
@@ -79,19 +111,13 @@ boxpilot rm my-ai
 
 ## Security
 
-See [SECURITY.md](SECURITY.md) for the full threat model and vulnerability reporting process.
+See [SECURITY.md](SECURITY.md) for the threat model and best-effort solo-maintainer disclosure policy.
 
-- Proxy defaults to `127.0.0.1:18080` (explicit `--listen 0.0.0.0:18080` required to expose on all interfaces).
-- Hop-by-hop header stripping, WebSocket-only upgrades, header read timeout, 64 KiB header cap, 1024 connection cap, upstream timeouts, constant-time API key comparison, `?apikey=` rejected outside WebSocket, loopback-only `X-Forwarded-For` trust, dotfile and symlink-escape blocking.
-- State dir `0700`; config, secrets, logs, and IPC socket `0600` (bound under `umask 0o177`); IPC request size cap (1 MiB), timeout, and `SO_PEERCRED` UID check (with `proot -0` real-UID compatibility).
-- Pinned versions and embedded SHA-256 verification for PostgREST, Supabase Auth, and `cloudflared`.
-- Cloudflare Tunnel `--token` is passed via `TUNNEL_TOKEN` env var (never in command-line args).
-- Supabase email auto-confirm and anonymous sign-ins are OFF by default, and new tables do not auto-grant permissions to `anon`.
-
-## Supported Platforms & Limitations
-- **Supported**: Linux `x86_64` and `aarch64` (static `musl` binary).
-- **Supabase Core**: installs PostgreSQL via `apt-get` on Debian/Ubuntu-based environments (not bundled in the binary).
-- **Not supported**: Windows, macOS.
+- Proxy defaults to `127.0.0.1:18080` (explicit `--listen 0.0.0.0:18080` required to expose externally).
+- Hop-by-hop header stripping, WebSocket-only upgrades, 10s / 64 KiB / 100-header limits, 1024 connection cap, upstream timeouts, constant-time API key compare, `?apikey=` rejected outside WebSocket, loopback-only XFF trust, dotfile/symlink-escape blocking, CRLF-safe redirects.
+- State dir `0700`; config, secrets, logs, and IPC socket `0600` (`umask 0o177`); IPC 1 MiB / 10s cap and `SO_PEERCRED` UID check (with `proot -0` real-UID compatibility).
+- Pinned versions and embedded SHA-256 verification for PostgREST, Supabase Auth, and `cloudflared`; `TUNNEL_TOKEN` passed via env var.
+- Supabase autoconfirm & anonymous sign-ins OFF by default; no default `anon` table grants.
 
 ## Contributing & License
 

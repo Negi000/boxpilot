@@ -153,6 +153,30 @@ fn default_restart_delay_ms() -> u64 {
     2000
 }
 
+fn default_max_restart_delay_ms() -> u64 {
+    30_000
+}
+
+fn default_max_restarts() -> u32 {
+    10
+}
+
+fn default_stable_window_secs() -> u64 {
+    60
+}
+
+fn default_health_check_interval_secs() -> u64 {
+    10
+}
+
+fn default_health_check_retries() -> u32 {
+    3
+}
+
+fn default_health_start_grace_secs() -> u64 {
+    30
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServiceConfig {
     pub command: String,
@@ -164,10 +188,47 @@ pub struct ServiceConfig {
     pub restart: RestartPolicy,
     #[serde(default = "default_restart_delay_ms")]
     pub restart_delay_ms: u64,
+    #[serde(default = "default_max_restart_delay_ms")]
+    pub max_restart_delay_ms: u64,
+    /// Consecutive failure limit before marking the service `failed` (0 = unlimited).
+    #[serde(default = "default_max_restarts")]
+    pub max_restarts: u32,
+    /// Uptime required before resetting the consecutive failure counter.
+    #[serde(default = "default_stable_window_secs")]
+    pub stable_window_secs: u64,
     #[serde(default = "default_true")]
     pub autostart: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_port: Option<u16>,
+    /// Runtime TCP health-check interval in seconds (0 = disabled).
+    #[serde(default = "default_health_check_interval_secs")]
+    pub health_check_interval_secs: u64,
+    /// Consecutive failed runtime probes before restarting.
+    #[serde(default = "default_health_check_retries")]
+    pub health_check_retries: u32,
+    /// Grace period after spawn before runtime health-check failures count.
+    #[serde(default = "default_health_start_grace_secs")]
+    pub health_start_grace_secs: u64,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            restart: RestartPolicy::default(),
+            restart_delay_ms: default_restart_delay_ms(),
+            max_restart_delay_ms: default_max_restart_delay_ms(),
+            max_restarts: default_max_restarts(),
+            stable_window_secs: default_stable_window_secs(),
+            autostart: true,
+            health_port: None,
+            health_check_interval_secs: default_health_check_interval_secs(),
+            health_check_retries: default_health_check_retries(),
+            health_start_grace_secs: default_health_start_grace_secs(),
+        }
+    }
 }
 
 pub fn load_config(path: &Path) -> Result<Config> {
@@ -325,12 +386,15 @@ listen = "127.0.0.1:18080"
 # cwd = "/root/ai-agent"
 # restart = "always"
 # restart_delay_ms = 2000
+# max_restart_delay_ms = 30000
+# max_restarts = 10
 # autostart = true
 
 # [services.browser-game]
 # command = "node server.js"
 # cwd = "/root/game"
 # health_port = 3000
+# health_check_interval_secs = 10
 # restart = "on-failure"
 # autostart = true
 # [services.browser-game.env]
@@ -381,6 +445,7 @@ mod tests {
                 restart_delay_ms: 1500,
                 autostart: true,
                 health_port: Some(3000),
+                ..ServiceConfig::default()
             },
         );
         cfg.services.insert(
@@ -393,6 +458,7 @@ mod tests {
                 restart_delay_ms: 2000,
                 autostart: true,
                 health_port: None,
+                ..ServiceConfig::default()
             },
         );
 

@@ -394,7 +394,8 @@ async fn reload_services(state: &Arc<Mutex<DaemonState>>, start_autostart: bool)
                 if start_autostart
                     && svc_cfg.autostart
                     && !rt.is_task_active()
-                    && (rt.state != "stopped" || rt.last_exit_code.is_none())
+                    && (rt.state != "stopped" && rt.state != "failed"
+                        || (rt.state == "stopped" && rt.last_exit_code.is_none()))
                 {
                     to_start.push(name.clone());
                 }
@@ -576,6 +577,61 @@ async fn collect_statuses(state: &Arc<Mutex<DaemonState>>) -> Vec<ServiceStatus>
     out
 }
 
+fn compute_backoff_delay_ms(base_ms: u64, max_ms: u64, consecutive_failures: u32) -> u64 {
+    let shift = consecutive_failures.saturating_sub(1).min(10);
+    let cap = max_ms.max(base_ms);
+    base_ms.saturating_mul(1u64 << shift).min(cap)
+}
+
+async fn probe_tcp_localhost(port: u16) -> bool {
+    let addr = format!("127.0.0.1:{}", port);
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+async fn monitor_health_port(
+    port: Option<u16>,
+    interval_secs: u64,
+    start_grace_secs: u64,
+    max_failures: u32,
+) {
+    let (Some(port), true, true) = (port, interval_secs > 0, max_failures > 0) else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let interval = Duration::from_secs(interval_secs);
+    let grace_deadline = Instant::now() + Duration::from_secs(start_grace_secs);
+    let grace_step = interval.min(Duration::from_secs(1));
+
+    // Startup grace phase: wait until port accepts TCP or grace window elapses.
+    while Instant::now() < grace_deadline {
+        if probe_tcp_localhost(port).await {
+            break;
+        }
+        tokio::time::sleep(grace_step).await;
+    }
+
+    // Steady-state phase: consecutive failed probes trigger restart.
+    let mut failures: u32 = 0;
+    loop {
+        tokio::time::sleep(interval).await;
+        if probe_tcp_localhost(port).await {
+            failures = 0;
+        } else {
+            failures = failures.saturating_add(1);
+            if failures >= max_failures {
+                return;
+            }
+        }
+    }
+}
+
 async fn supervise_service(
     paths: StatePaths,
     name: String,
@@ -588,6 +644,7 @@ async fn supervise_service(
         path: log_path,
         rotated_path,
     }));
+    let mut consecutive_failures: u32 = 0;
 
     loop {
         if *stop_rx.borrow() == LoopSignal::Stop {
@@ -615,13 +672,47 @@ async fn supervise_service(
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
                 append_log_line(&log_writer, "sys", &format!("spawn failed: {}", e)).await;
-                let mut rt = entry.lock().await;
-                rt.state = "backoff".to_string();
-                rt.pid = None;
-                rt.started_at = None;
-                drop(rt);
-                if wait_or_stop(&mut stop_rx, Duration::from_millis(cfg.restart_delay_ms)).await {
+                if cfg.max_restarts > 0 && consecutive_failures >= cfg.max_restarts {
+                    append_log_line(
+                        &log_writer,
+                        "sys",
+                        &format!(
+                            "'{}' reached max_restarts ({}); marking state=failed",
+                            name, cfg.max_restarts
+                        ),
+                    )
+                    .await;
+                    let mut rt = entry.lock().await;
+                    rt.state = "failed".to_string();
+                    rt.pid = None;
+                    rt.started_at = None;
+                    break;
+                }
+                let delay_ms = compute_backoff_delay_ms(
+                    cfg.restart_delay_ms,
+                    cfg.max_restart_delay_ms,
+                    consecutive_failures,
+                );
+                append_log_line(
+                    &log_writer,
+                    "sys",
+                    &format!(
+                        "backoff {}ms before restart (failure {}/{})",
+                        delay_ms, consecutive_failures, cfg.max_restarts
+                    ),
+                )
+                .await;
+                {
+                    let mut rt = entry.lock().await;
+                    rt.state = "backoff".to_string();
+                    rt.pid = None;
+                    rt.started_at = None;
+                }
+                if wait_or_stop(&mut stop_rx, Duration::from_millis(delay_ms)).await {
+                    let mut rt = entry.lock().await;
+                    rt.state = "stopped".to_string();
                     break;
                 }
                 let mut rt = entry.lock().await;
@@ -631,6 +722,7 @@ async fn supervise_service(
         };
 
         let pid = child.id().unwrap_or(0);
+        let run_started = Instant::now();
         append_log_line(
             &log_writer,
             "sys",
@@ -642,7 +734,7 @@ async fn supervise_service(
             let mut rt = entry.lock().await;
             rt.state = "running".to_string();
             rt.pid = Some(pid);
-            rt.started_at = Some(Instant::now());
+            rt.started_at = Some(run_started);
         }
 
         let out_task = child.stdout.take().map(|stdout| {
@@ -665,8 +757,33 @@ async fn supervise_service(
         });
 
         let mut stopped_by_user = false;
+        let mut unhealthy = false;
+        let health_fut = monitor_health_port(
+            cfg.health_port,
+            cfg.health_check_interval_secs,
+            cfg.health_start_grace_secs,
+            cfg.health_check_retries,
+        );
+        tokio::pin!(health_fut);
+
         let exit_status = tokio::select! {
             res = child.wait() => res.ok(),
+            _ = &mut health_fut => {
+                unhealthy = true;
+                append_log_line(
+                    &log_writer,
+                    "sys",
+                    &format!(
+                        "health check failed for '{}' on 127.0.0.1:{} ({} consecutive failures); restarting",
+                        name,
+                        cfg.health_port.unwrap_or(0),
+                        cfg.health_check_retries
+                    ),
+                )
+                .await;
+                terminate_child(pid, &mut child).await;
+                None
+            }
             _ = stop_rx.changed() => {
                 if *stop_rx.borrow() == LoopSignal::Stop {
                     stopped_by_user = true;
@@ -676,10 +793,10 @@ async fn supervise_service(
             }
         };
 
-        // Clean up any surviving grandchildren in the exited process group
+        // Gracefully clean up any surviving grandchildren in the exited process group
         // before draining logs and restarting.
-        if !stopped_by_user && pid > 0 {
-            kill_process_group(pid, libc::SIGKILL);
+        if !stopped_by_user && !unhealthy && pid > 0 {
+            cleanup_process_group(pid).await;
         }
 
         // Avoid hanging forever if a grandchild keeps stdout/stderr pipes open.
@@ -712,24 +829,34 @@ async fn supervise_service(
             None => (None, false),
         };
 
-        append_log_line(
-            &log_writer,
-            "sys",
-            &format!(
-                "exited '{}' (pid={}, code={})",
-                name,
-                pid,
-                code.map(|c| c.to_string())
-                    .unwrap_or_else(|| "?".to_string())
-            ),
-        )
-        .await;
+        if !unhealthy {
+            append_log_line(
+                &log_writer,
+                "sys",
+                &format!(
+                    "exited '{}' (pid={}, code={})",
+                    name,
+                    pid,
+                    code.map(|c| c.to_string())
+                        .unwrap_or_else(|| "?".to_string())
+                ),
+            )
+            .await;
+        }
 
-        let should_restart = match cfg.restart {
-            crate::config::RestartPolicy::Always => true,
-            crate::config::RestartPolicy::OnFailure => !success,
-            crate::config::RestartPolicy::Never => false,
-        };
+        let should_restart = unhealthy
+            || match cfg.restart {
+                crate::config::RestartPolicy::Always => true,
+                crate::config::RestartPolicy::OnFailure => !success,
+                crate::config::RestartPolicy::Never => false,
+            };
+
+        let run_duration = run_started.elapsed();
+        if !unhealthy && run_duration >= Duration::from_secs(cfg.stable_window_secs) {
+            consecutive_failures = 0;
+        } else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+        }
 
         {
             let mut rt = entry.lock().await;
@@ -740,10 +867,45 @@ async fn supervise_service(
                 rt.state = "exited".to_string();
                 break;
             }
+            if cfg.max_restarts > 0 && consecutive_failures >= cfg.max_restarts {
+                rt.state = "failed".to_string();
+                drop(rt);
+                append_log_line(
+                    &log_writer,
+                    "sys",
+                    &format!(
+                        "'{}' reached max_restarts ({}); marking state=failed",
+                        name, cfg.max_restarts
+                    ),
+                )
+                .await;
+                break;
+            }
             rt.state = "backoff".to_string();
         }
 
-        if wait_or_stop(&mut stop_rx, Duration::from_millis(cfg.restart_delay_ms)).await {
+        let delay_ms = compute_backoff_delay_ms(
+            cfg.restart_delay_ms,
+            cfg.max_restart_delay_ms,
+            consecutive_failures,
+        );
+        append_log_line(
+            &log_writer,
+            "sys",
+            &format!(
+                "backoff {}ms before restart (failure {}/{})",
+                delay_ms,
+                consecutive_failures,
+                if cfg.max_restarts == 0 {
+                    "inf".to_string()
+                } else {
+                    cfg.max_restarts.to_string()
+                }
+            ),
+        )
+        .await;
+
+        if wait_or_stop(&mut stop_rx, Duration::from_millis(delay_ms)).await {
             let mut rt = entry.lock().await;
             rt.state = "stopped".to_string();
             break;
@@ -756,31 +918,56 @@ async fn supervise_service(
 
 async fn terminate_child(pid: u32, child: &mut tokio::process::Child) {
     if pid > 0 {
-        kill_process_group(pid, libc::SIGTERM);
+        if !signal_process_group(pid, libc::SIGTERM) {
+            let _ = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        }
     } else {
         let _ = child.start_kill();
     }
 
     match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-        Ok(_) => (),
+        Ok(_) => {
+            if pid > 0 {
+                cleanup_process_group(pid).await;
+            }
+        }
         Err(_) => {
             if pid > 0 {
-                kill_process_group(pid, libc::SIGKILL);
+                if !signal_process_group(pid, libc::SIGKILL) {
+                    let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                }
             } else {
                 let _ = child.kill().await;
             }
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            if pid > 0 {
+                cleanup_process_group(pid).await;
+            }
         }
     }
 }
 
-fn kill_process_group(pid: u32, sig: i32) {
-    unsafe {
-        let pg_res = libc::kill(-(pid as i32), sig);
-        if pg_res != 0 {
-            let _ = libc::kill(pid as i32, sig);
-        }
+/// Signals only the process group `-pgid` without falling back to a bare PID.
+/// Safe to use after `child.wait()` has already reaped the group leader.
+fn signal_process_group(pgid: u32, sig: i32) -> bool {
+    unsafe { libc::kill(-(pgid as i32), sig) == 0 }
+}
+
+/// Sends SIGTERM to surviving grandchildren in `pgid`, waits up to 1s for clean
+/// exit, and escalates to SIGKILL only if members remain alive.
+async fn cleanup_process_group(pgid: u32) {
+    if pgid == 0 || !signal_process_group(pgid, 0) {
+        return;
     }
+    let _ = signal_process_group(pgid, libc::SIGTERM);
+    let deadline = Instant::now() + Duration::from_millis(1000);
+    while Instant::now() < deadline {
+        if !signal_process_group(pgid, 0) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = signal_process_group(pgid, libc::SIGKILL);
 }
 
 async fn wait_or_stop(stop_rx: &mut watch::Receiver<LoopSignal>, dur: Duration) -> bool {
@@ -864,5 +1051,22 @@ mod tests {
     fn test_format_unix_utc() {
         assert_eq!(format_unix_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_unix_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn test_compute_backoff_delay_ms() {
+        assert_eq!(compute_backoff_delay_ms(1000, 30_000, 0), 1000);
+        assert_eq!(compute_backoff_delay_ms(1000, 30_000, 1), 1000);
+        assert_eq!(compute_backoff_delay_ms(1000, 30_000, 2), 2000);
+        assert_eq!(compute_backoff_delay_ms(1000, 30_000, 3), 4000);
+        assert_eq!(compute_backoff_delay_ms(1000, 30_000, 6), 30_000);
+        assert_eq!(compute_backoff_delay_ms(1000, 30_000, 100), 30_000);
+        // max_ms smaller than base_ms clamps up to base_ms
+        assert_eq!(compute_backoff_delay_ms(5000, 1000, 1), 5000);
+        // overflow safety
+        assert_eq!(
+            compute_backoff_delay_ms(u64::MAX / 2, u64::MAX, 5),
+            u64::MAX
+        );
     }
 }

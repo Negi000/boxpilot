@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="440" viewBox="0 0 880 440" role="img" aria-label="boxpilot v0.6.0 TUI dashboard demo">
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="440" viewBox="0 0 880 440" role="img" aria-label="boxpilot v0.6.1 TUI dashboard demo">
   <style>
     .bg { fill: #0d1117; }
     .chrome { fill: #161b22; }
@@ -31,7 +31,7 @@
 
   <!-- Top header bar -->
   <text class="mono" x="18" y="57">
-    <tspan class="cyan">boxpilot v0.6.0</tspan>
+    <tspan class="cyan">boxpilot v0.6.1</tspan>
     <tspan class="yellow">  [proot/container]</tspan>
     <tspan class="muted">  daemon: </tspan><tspan class="green">online</tspan>
     <tspan class="muted">  proxy: </tspan><tspan class="green">listening 127.0.0.1:18080 (2 routes)</tspan>

@@ -1,6 +1,6 @@
 [package]
 name = "boxpilot"
-version = "0.6.0"
+version = "0.6.1"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Negi000/boxpilot"
 readme = "README.md"
@@ -32,4 +32,4 @@ strip = true
 lto = true
 codegen-units = 1
 opt-level = "z"
-panic = "abort"
+# Keep panic = "unwind" so a panic in one tokio task cannot abort the supervisor daemon.

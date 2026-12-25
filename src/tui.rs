@@ -849,6 +849,7 @@ fn draw_services_table(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
             let state_style = match s.state.as_str() {
                 "running" => Style::default().fg(Color::Green),
                 "backoff" => Style::default().fg(Color::Yellow),
+                "failed" => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                 "exited" => Style::default().fg(Color::Red),
                 _ => Style::default().fg(Color::DarkGray),
             };

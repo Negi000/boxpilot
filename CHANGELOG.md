@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1 — supervisor resilience & honest scope
+- Daemon survival: restored `panic = "unwind"` in release builds so a task panic cannot abort the supervisor daemon; eliminated all non-test `.unwrap()` / `.expect()` calls across `src/*.rs` (including CRLF-safe `redirect_response`).
+- Supervisor resilience: added exponential backoff (`max_restart_delay_ms`), `max_restarts` limit transitioning to `failed` state (not auto-started by unrelated reloads; `--max-restarts` CLI flag), `stable_window_secs` reset, runtime TCP health-port monitoring (`--health-check-interval-secs`), and `failed` reporting in TUI and `systemctl` shim.
+- Process cleanup: replaced immediate post-exit `SIGKILL` with graceful grandchild `SIGTERM` (1s wait) before escalating to `SIGKILL`, using group-only signaling after `child.wait()`.
+- Supabase portability: dynamic localhost port fallback (`pick_available_port`) instead of fixed ports; multi-distro PostgreSQL binary discovery (Debian/Ubuntu, Fedora/Rocky/RHEL, Alpine, and `PATH`) with distro-specific install hints; documented why `PgLayout::resolve` intentionally uses userspace `geteuid()` under `proot -0`.
+- Tests: added unit tests for backoff, redirect CRLF rejection, port fallback, and multi-distro PG discovery, plus integration tests for crash-loop `failed` state, runtime health-port restart, and graceful grandchild `SIGTERM`.
+- Docs: clarified early-stage status, Supabase Core scope & missing features, auto-install distro limits, comparison table, "when not to use", and best-effort security response.
+
 ## 0.6.0 — security hardening
 - Proxy: hop-by-hop stripping, WebSocket-only upgrades, header/connection limits & timeouts, constant-time API-key check, no `?apikey=` outside WebSocket, XFF spoof protection, static symlink/dotfile guard, default listen 127.0.0.1.
 - IPC: request size cap + timeout, peer-uid check, umask-safe socket bind; 0700 state dir, 0600 config/logs.

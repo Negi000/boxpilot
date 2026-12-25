@@ -392,16 +392,18 @@ pub fn extract_supabase_apikey(
 }
 
 fn cors_preflight_response() -> Response<ProxyBody> {
-    Response::builder()
-        .status(StatusCode::NO_CONTENT)
-        .header("access-control-allow-origin", "*")
-        .header("access-control-allow-methods", CORS_ALLOW_METHODS)
-        .header("access-control-allow-headers", CORS_ALLOW_HEADERS)
-        .header("access-control-expose-headers", CORS_EXPOSE_HEADERS)
-        .header("access-control-max-age", "86400")
-        .header(CONTENT_LENGTH, "0")
-        .body(empty_body())
-        .unwrap()
+    build_response(
+        StatusCode::NO_CONTENT,
+        &[
+            ("access-control-allow-origin", "*"),
+            ("access-control-allow-methods", CORS_ALLOW_METHODS),
+            ("access-control-allow-headers", CORS_ALLOW_HEADERS),
+            ("access-control-expose-headers", CORS_EXPOSE_HEADERS),
+            ("access-control-max-age", "86400"),
+            (CONTENT_LENGTH.as_str(), "0"),
+        ],
+        empty_body(),
+    )
 }
 
 fn apply_cors_headers(headers: &mut HeaderMap) {
@@ -736,13 +738,16 @@ async fn serve_static(
     let len = meta.len();
     let mime = mime_type_for_path(&target);
 
+    let len_str = len.to_string();
     if method == Method::HEAD {
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, mime)
-            .header(CONTENT_LENGTH, len.to_string())
-            .body(empty_body())
-            .unwrap();
+        return build_response(
+            StatusCode::OK,
+            &[
+                (CONTENT_TYPE.as_str(), mime),
+                (CONTENT_LENGTH.as_str(), &len_str),
+            ],
+            empty_body(),
+        );
     }
 
     let mut file = match tokio::fs::File::open(&target).await {
@@ -770,13 +775,15 @@ async fn serve_static(
         }
     });
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, mime)
-        .header(CONTENT_LENGTH, len.to_string())
-        .header("x-content-type-options", "nosniff")
-        .body(ReceiverBody { rx }.boxed())
-        .unwrap()
+    build_response(
+        StatusCode::OK,
+        &[
+            (CONTENT_TYPE.as_str(), mime),
+            (CONTENT_LENGTH.as_str(), &len_str),
+            ("x-content-type-options", "nosniff"),
+        ],
+        ReceiverBody { rx }.boxed(),
+    )
 }
 
 fn percent_decode(input: &str) -> String {
@@ -921,43 +928,73 @@ fn bytes_body(b: Bytes) -> ProxyBody {
     Full::new(b).map_err(|never| match never {}).boxed()
 }
 
+fn build_response(
+    status: StatusCode,
+    headers: &[(&str, &str)],
+    body: ProxyBody,
+) -> Response<ProxyBody> {
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    for (k, v) in headers {
+        if let (Ok(name), Ok(val)) = (
+            hyper::header::HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            resp.headers_mut().insert(name, val);
+        }
+    }
+    resp
+}
+
 fn text_response(status: StatusCode, body: impl Into<String>) -> Response<ProxyBody> {
     let b = Bytes::from(body.into());
-    Response::builder()
-        .status(status)
-        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-        .header(CONTENT_LENGTH, b.len().to_string())
-        .body(bytes_body(b))
-        .unwrap()
+    let len_str = b.len().to_string();
+    build_response(
+        status,
+        &[
+            (CONTENT_TYPE.as_str(), "text/plain; charset=utf-8"),
+            (CONTENT_LENGTH.as_str(), &len_str),
+        ],
+        bytes_body(b),
+    )
 }
 
 fn json_response(status: StatusCode, body: impl Into<String>) -> Response<ProxyBody> {
     let b = Bytes::from(body.into());
-    Response::builder()
-        .status(status)
-        .header(CONTENT_TYPE, "application/json")
-        .header(CONTENT_LENGTH, b.len().to_string())
-        .body(bytes_body(b))
-        .unwrap()
+    let len_str = b.len().to_string();
+    build_response(
+        status,
+        &[
+            (CONTENT_TYPE.as_str(), "application/json"),
+            (CONTENT_LENGTH.as_str(), &len_str),
+        ],
+        bytes_body(b),
+    )
 }
 
 fn html_response(status: StatusCode, body: impl Into<String>) -> Response<ProxyBody> {
     let b = Bytes::from(body.into());
-    Response::builder()
-        .status(status)
-        .header(CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(CONTENT_LENGTH, b.len().to_string())
-        .body(bytes_body(b))
-        .unwrap()
+    let len_str = b.len().to_string();
+    build_response(
+        status,
+        &[
+            (CONTENT_TYPE.as_str(), "text/html; charset=utf-8"),
+            (CONTENT_LENGTH.as_str(), &len_str),
+        ],
+        bytes_body(b),
+    )
 }
 
 fn redirect_response(status: StatusCode, location: &str) -> Response<ProxyBody> {
-    Response::builder()
-        .status(status)
-        .header(LOCATION, location)
-        .header(CONTENT_LENGTH, "0")
-        .body(empty_body())
-        .unwrap()
+    let Ok(loc_val) = HeaderValue::from_str(location) else {
+        return text_response(StatusCode::BAD_REQUEST, "invalid redirect location\n");
+    };
+    let mut resp = Response::new(empty_body());
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(LOCATION, loc_val);
+    resp.headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+    resp
 }
 
 #[cfg(test)]
@@ -1139,5 +1176,12 @@ mod tests {
         let ok = rt.block_on(serve_static(&Method::GET, "/ok.txt", "/", &root));
         assert_eq!(ok.status(), StatusCode::OK);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_redirect_response_rejects_invalid_header_without_panic() {
+        let resp = redirect_response(StatusCode::TEMPORARY_REDIRECT, "/ok\r\nX-Injected: evil");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(!resp.headers().contains_key(LOCATION));
     }
 }

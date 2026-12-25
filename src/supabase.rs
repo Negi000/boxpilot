@@ -55,6 +55,10 @@ pub struct PgLayout {
 }
 
 impl PgLayout {
+    /// Intentionally checks userspace `libc::geteuid() == 0` (NOT `real_euid()`).
+    /// Under `proot -0`, `initdb`/`postgres` also see faked `euid == 0` and refuse
+    /// to run as root, so we must drop to `su -s /bin/sh postgres` there. By contrast,
+    /// `daemon.rs` uses `real_euid()` for `SO_PEERCRED` because the kernel never fakes it.
     pub fn resolve(paths: &StatePaths) -> Self {
         let is_root = unsafe { libc::geteuid() == 0 };
         if is_root {
@@ -181,6 +185,28 @@ pub fn sign_hs256_jwt(role: &str, secret: &str, iat: u64, exp: u64) -> String {
     format!("{}.{}", signing_input, s_b64)
 }
 
+/// Bind `preferred` on `127.0.0.1` if free and not in `reserved`; otherwise
+/// ask the OS for an ephemeral unused port (retrying up to 16 times).
+pub fn pick_available_port(preferred: u16, reserved: &[u16]) -> Result<u16> {
+    if !reserved.contains(&preferred) {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", preferred)) {
+            let port = listener.local_addr()?.port();
+            drop(listener);
+            return Ok(port);
+        }
+    }
+    for _ in 0..16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .context("failed to allocate ephemeral localhost port")?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        if port > 0 && !reserved.contains(&port) {
+            return Ok(port);
+        }
+    }
+    anyhow::bail!("could not allocate an available localhost port");
+}
+
 pub fn load_or_create_secrets(paths: &StatePaths) -> Result<SupabaseSecrets> {
     paths.ensure_dirs()?;
     let sp = secrets_path(paths);
@@ -202,14 +228,18 @@ pub fn load_or_create_secrets(paths: &StatePaths) -> Result<SupabaseSecrets> {
     let anon_key = sign_hs256_jwt("anon", &jwt_secret, iat, exp);
     let service_role_key = sign_hs256_jwt("service_role", &jwt_secret, iat, exp);
 
+    let pg_port = pick_available_port(15432, &[])?;
+    let rest_port = pick_available_port(13000, &[pg_port])?;
+    let auth_port = pick_available_port(19999, &[pg_port, rest_port])?;
+
     let secrets = SupabaseSecrets {
         jwt_secret,
         db_password,
         anon_key,
         service_role_key,
-        pg_port: 15432,
-        rest_port: 13000,
-        auth_port: 19999,
+        pg_port,
+        rest_port,
+        auth_port,
     };
 
     write_secret_file(&sp, &serde_json::to_string_pretty(&secrets)?)?;
@@ -316,43 +346,83 @@ pub fn extract_tar_xz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
     unpack_res
 }
 
-fn find_postgres_bins() -> Option<(u32, PostgresBins)> {
+fn postgres_bins_from_dir(bin_dir: &Path) -> Option<PostgresBins> {
+    let initdb = bin_dir.join("initdb");
+    let postgres = bin_dir.join("postgres");
+    let psql = bin_dir.join("psql");
+    let pg_isready = bin_dir.join("pg_isready");
+    if initdb.exists() && postgres.exists() && psql.exists() && pg_isready.exists() {
+        Some(PostgresBins {
+            initdb,
+            postgres,
+            psql,
+            pg_isready,
+        })
+    } else {
+        None
+    }
+}
+
+fn consider_pg_candidate(best: &mut Option<(u32, PostgresBins)>, ver: u32, bin_dir: &Path) {
+    if let Some(bins) = postgres_bins_from_dir(bin_dir) {
+        if best.as_ref().map(|(bv, _)| ver >= *bv).unwrap_or(true) {
+            *best = Some((ver, bins));
+        }
+    }
+}
+
+fn find_postgres_bins_in(
+    debian_root: &Path,
+    rhel_root: &Path,
+    alpine_root: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<(u32, PostgresBins)> {
     let mut best: Option<(u32, PostgresBins)> = None;
-    if let Ok(entries) = fs::read_dir("/usr/lib/postgresql") {
+
+    // Debian / Ubuntu: /usr/lib/postgresql/<ver>/bin
+    if let Ok(entries) = fs::read_dir(debian_root) {
         for entry in entries.flatten() {
             let ver_str = entry.file_name().to_string_lossy().into_owned();
-            let ver: u32 = ver_str.parse().unwrap_or(0);
-            let bin_dir = entry.path().join("bin");
-            let initdb = bin_dir.join("initdb");
-            let postgres = bin_dir.join("postgres");
-            let psql = bin_dir.join("psql");
-            let pg_isready = bin_dir.join("pg_isready");
-            if initdb.exists()
-                && postgres.exists()
-                && psql.exists()
-                && pg_isready.exists()
-                && best.as_ref().map(|(bv, _)| ver >= *bv).unwrap_or(true)
-            {
-                best = Some((
-                    ver,
-                    PostgresBins {
-                        initdb,
-                        postgres,
-                        psql,
-                        pg_isready,
-                    },
-                ));
+            if let Ok(ver) = ver_str.parse::<u32>() {
+                consider_pg_candidate(&mut best, ver, &entry.path().join("bin"));
             }
         }
     }
+
+    // Fedora / Rocky / RHEL (PGDG): /usr/pgsql-<ver>/bin
+    if let Ok(entries) = fs::read_dir(rhel_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(ver_str) = name.strip_prefix("pgsql-") {
+                if let Ok(ver) = ver_str.parse::<u32>() {
+                    consider_pg_candidate(&mut best, ver, &entry.path().join("bin"));
+                }
+            }
+        }
+    }
+
+    // Alpine: /usr/libexec/postgresql<ver> (binaries directly inside or in /bin)
+    if let Ok(entries) = fs::read_dir(alpine_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(ver_str) = name.strip_prefix("postgresql") {
+                if let Ok(ver) = ver_str.parse::<u32>() {
+                    let p = entry.path();
+                    consider_pg_candidate(&mut best, ver, &p);
+                    consider_pg_candidate(&mut best, ver, &p.join("bin"));
+                }
+            }
+        }
+    }
+
     if best.is_some() {
         return best;
     }
 
     // Fallback: locate in PATH
+    let path_var = path_var?;
     let locate = |name: &str| -> Option<PathBuf> {
-        let path_var = std::env::var_os("PATH")?;
-        for dir in std::env::split_paths(&path_var) {
+        for dir in std::env::split_paths(path_var) {
             let p = dir.join(name);
             if p.exists() {
                 return Some(p);
@@ -369,6 +439,16 @@ fn find_postgres_bins() -> Option<(u32, PostgresBins)> {
             pg_isready: locate("pg_isready")?,
         },
     ))
+}
+
+fn find_postgres_bins() -> Option<(u32, PostgresBins)> {
+    let path_var = std::env::var_os("PATH");
+    find_postgres_bins_in(
+        Path::new("/usr/lib/postgresql"),
+        Path::new("/usr"),
+        Path::new("/usr/libexec"),
+        path_var.as_deref(),
+    )
 }
 
 fn run_apt_install(pkgs: &[&str]) -> Result<()> {
@@ -443,7 +523,11 @@ fn ensure_supabase_binaries(
                 (ver, bins)
             } else {
                 anyhow::bail!(
-                    "PostgreSQL (initdb/postgres/psql/pg_isready) not found; install postgresql first"
+                    "PostgreSQL (initdb/postgres/psql/pg_isready) not found.\n\
+                     Install PostgreSQL for your distro and re-run:\n\
+                       - Debian/Ubuntu: apt-get install -y postgresql postgresql-client\n\
+                       - Alpine:        apk add postgresql postgresql-client\n\
+                       - Fedora/Rocky:  dnf install -y postgresql-server postgresql"
                 );
             }
         }
@@ -887,6 +971,7 @@ pub fn supabase_up(
             restart_delay_ms: 2000,
             autostart: true,
             health_port: Some(secrets.pg_port),
+            ..ServiceConfig::default()
         },
     );
     save_config(&paths.config, &cfg)?;
@@ -964,6 +1049,7 @@ NOTIFY pgrst, 'reload schema';
             restart_delay_ms: 2000,
             autostart: true,
             health_port: Some(secrets.auth_port),
+            ..ServiceConfig::default()
         },
     );
 
@@ -978,6 +1064,7 @@ NOTIFY pgrst, 'reload schema';
             restart_delay_ms: 2000,
             autostart: true,
             health_port: Some(secrets.rest_port),
+            ..ServiceConfig::default()
         },
     );
 
@@ -1279,6 +1366,65 @@ mod tests {
         let extracted = fs::read_to_string(out_dir.join("sub/hello.txt")).unwrap();
         assert_eq!(extracted, "hello boxpilot supabase");
         assert!(!xz_path.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_pick_available_port_falls_back_when_occupied() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let held_port = held.local_addr().unwrap().port();
+        let picked = pick_available_port(held_port, &[]).unwrap();
+        assert!(picked > 0);
+        assert_ne!(picked, held_port);
+        drop(held);
+
+        let reserved_pick = pick_available_port(held_port, &[held_port]).unwrap();
+        assert!(reserved_pick > 0);
+        assert_ne!(reserved_pick, held_port);
+    }
+
+    #[test]
+    fn test_find_postgres_bins_discovers_debian_rhel_and_alpine_layouts() {
+        fn touch_pg_bins(dir: &Path) {
+            fs::create_dir_all(dir).unwrap();
+            for name in ["initdb", "postgres", "psql", "pg_isready"] {
+                fs::write(dir.join(name), "").unwrap();
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = PathBuf::from(format!("/tmp/bp-pgfind-{}", nanos));
+        let deb = base.join("deb");
+        let rhel = base.join("rhel");
+        let alpine = base.join("alpine");
+        let empty = base.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+
+        // Debian layout: /usr/lib/postgresql/16/bin
+        touch_pg_bins(&deb.join("16/bin"));
+        let (v, b) = find_postgres_bins_in(&deb, &empty, &empty, None).unwrap();
+        assert_eq!(v, 16);
+        assert_eq!(b.postgres, deb.join("16/bin/postgres"));
+
+        // RHEL/Fedora/Rocky layout: /usr/pgsql-17/bin
+        touch_pg_bins(&rhel.join("pgsql-17/bin"));
+        let (v, b) = find_postgres_bins_in(&empty, &rhel, &empty, None).unwrap();
+        assert_eq!(v, 17);
+        assert_eq!(b.postgres, rhel.join("pgsql-17/bin/postgres"));
+
+        // Alpine layout: /usr/libexec/postgresql16 (direct binaries)
+        touch_pg_bins(&alpine.join("postgresql16"));
+        let (v, b) = find_postgres_bins_in(&empty, &empty, &alpine, None).unwrap();
+        assert_eq!(v, 16);
+        assert_eq!(b.postgres, alpine.join("postgresql16/postgres"));
+
+        // Highest version wins across layouts
+        let (v, _) = find_postgres_bins_in(&deb, &rhel, &alpine, None).unwrap();
+        assert_eq!(v, 17);
 
         let _ = fs::remove_dir_all(&base);
     }

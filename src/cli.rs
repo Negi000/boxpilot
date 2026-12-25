@@ -66,9 +66,15 @@ pub enum Commands {
         /// Restart policy
         #[arg(long, value_enum, default_value_t = RestartPolicy::Always)]
         restart: RestartPolicy,
-        /// Optional TCP port to check for readiness
+        /// Optional TCP port to check for readiness and runtime liveness
         #[arg(long)]
         health_port: Option<u16>,
+        /// Maximum consecutive restarts before marking failed (0 = unlimited)
+        #[arg(long, default_value_t = 10)]
+        max_restarts: u32,
+        /// Runtime TCP health-check interval in seconds (0 = disable)
+        #[arg(long, default_value_t = 10)]
+        health_check_interval_secs: u64,
         /// Environment variable (KEY=VALUE), repeatable
         #[arg(long = "env")]
         envs: Vec<String>,
@@ -323,6 +329,8 @@ pub fn run_entrypoint() -> Result<()> {
             cwd,
             restart,
             health_port,
+            max_restarts,
+            health_check_interval_secs,
             envs,
             wait_ready,
             timeout_secs,
@@ -348,8 +356,11 @@ pub fn run_entrypoint() -> Result<()> {
                     env: env_map,
                     restart,
                     restart_delay_ms: 2000,
+                    max_restarts,
                     autostart: true,
                     health_port,
+                    health_check_interval_secs,
+                    ..ServiceConfig::default()
                 },
             );
             save_config(&paths.config, &cfg)?;
@@ -560,7 +571,7 @@ fn handle_proxy_command(paths: &StatePaths, action: ProxyCommands) -> Result<()>
                     last_error: None,
                 })
             };
-            let st = status.unwrap();
+            let st = status.context("daemon did not return proxy status")?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
@@ -750,6 +761,7 @@ pub(crate) fn start_tunnel(
             restart_delay_ms: 3000,
             autostart: true,
             health_port: None,
+            ..ServiceConfig::default()
         },
     );
     save_config(&paths.config, &cfg)?;
@@ -973,17 +985,25 @@ fn run_systemctl_shim(args: &[String]) -> Result<i32> {
                 return Ok(3);
             }
             let resp = send_request(&paths, &Request::Status)?;
-            let active = resp
+            let state = resp
                 .services
                 .unwrap_or_default()
-                .iter()
-                .any(|s| s.name == unit && s.state == "running");
-            if active {
-                println!("active");
-                Ok(0)
-            } else {
-                println!("inactive");
-                Ok(3)
+                .into_iter()
+                .find(|s| s.name == unit)
+                .map(|s| s.state);
+            match state.as_deref() {
+                Some("running") => {
+                    println!("active");
+                    Ok(0)
+                }
+                Some("failed") => {
+                    println!("failed");
+                    Ok(3)
+                }
+                _ => {
+                    println!("inactive");
+                    Ok(3)
+                }
             }
         }
         "status" => {
@@ -1032,6 +1052,7 @@ fn print_systemctl_unit(svc: &ServiceStatus) {
     let active_label = match svc.state.as_str() {
         "running" => "active (running)",
         "backoff" => "activating (auto-restart)",
+        "failed" => "failed (start-limit-hit)",
         "stopped" => "inactive (dead)",
         "exited" => "inactive (exited)",
         other => other,
