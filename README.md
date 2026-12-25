@@ -13,6 +13,9 @@ Altare / Pterodactyl 系パネル / `proot` コンテナなどの制限付き Li
 
 ![hakokeel TUI demo](docs/demo.svg)
 
+> 実戦記録：[Altare サンドボックスで Supabase Core と Hermes を常駐させる](docs/field-report-01-altare.md)
+> （Docker・systemd 無しの proot 環境、2026-12-25〜観測中）
+
 ## 特徴
 - **単一バイナリ（静的リンク `musl`）**: 依存ライブラリゼロ、置くだけで動作（`v0.6.2`: `x86_64` 約 `3.7 MB`・`panic = "unwind"` 維持によりタスク単位の panic でデーモン全体が落ちない構成）。
 - **堅牢な非特権プロセスマネージャ**: `systemd` や `cgroups` 操作権限がない `proot -0` 環境でも動作。指数バックオフ再起動、`max_restarts` 上限による `failed` 状態遷移（無関係なリロードでの自動再起動を抑止）、稼働中 TCP ヘルスチェック（`health_port`）、親終了時の孫プロセスへの `SIGTERM` 猶予付き清掃、5 MiB ログローテーション、`systemctl` 互換シムを搭載。
