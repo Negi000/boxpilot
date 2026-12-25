@@ -45,7 +45,8 @@ fn test_top_once_snapshot() {
         String::from_utf8_lossy(&snap.stderr)
     );
     let out = String::from_utf8_lossy(&snap.stdout);
-    assert!(out.contains("boxpilot v0.4.0"), "missing header:\n{}", out);
+    let expected_header = format!("boxpilot v{}", env!("CARGO_PKG_VERSION"));
+    assert!(out.contains(&expected_header), "missing header:\n{}", out);
     assert!(out.contains("snap-worker"), "missing service:\n{}", out);
     assert!(out.contains("running"), "missing state:\n{}", out);
     assert!(

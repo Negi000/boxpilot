@@ -4,6 +4,7 @@ mod daemon;
 mod doctor;
 mod protocol;
 mod proxy;
+mod supabase;
 mod tui;
 mod tunnel;
 

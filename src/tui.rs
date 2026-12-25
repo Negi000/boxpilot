@@ -877,12 +877,12 @@ fn draw_services_table(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
     let table = Table::new(
         rows,
         [
-            Constraint::Min(13),
+            Constraint::Min(12),
             Constraint::Length(8),
-            Constraint::Length(6),
+            Constraint::Length(5),
             Constraint::Length(5),
             Constraint::Length(3),
-            Constraint::Length(6),
+            Constraint::Length(5),
             Constraint::Length(5),
         ],
     )
@@ -1091,6 +1091,8 @@ oom_group_kill 0
                 upstream: Some("127.0.0.1:19001".to_string()),
                 static_dir: None,
                 strip_prefix: true,
+                cors: false,
+                supabase_apikey_auth: false,
             },
         );
         app.proxy = Some(ProxyStatus {
@@ -1118,7 +1120,8 @@ oom_group_kill 0
             }
             text.push('\n');
         }
-        assert!(text.contains("boxpilot v0.4.0"), "missing header:\n{}", text);
+        let expected_header = format!("boxpilot v{}", env!("CARGO_PKG_VERSION"));
+        assert!(text.contains(&expected_header), "missing header:\n{}", text);
         assert!(text.contains("4.00 GiB"), "missing memory quota:\n{}", text);
         assert!(text.contains("1.25 cores"), "missing cpu quota:\n{}", text);
         assert!(text.contains("demo-ai"), "missing service name:\n{}", text);

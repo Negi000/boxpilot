@@ -2,9 +2,9 @@ use crate::config::{ProxyConfig, RouteConfig};
 use crate::protocol::ProxyStatus;
 use bytes::Bytes;
 use http::header::{
-    CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, UPGRADE,
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, UPGRADE,
 };
-use http::{HeaderValue, Method, Request, Response, StatusCode, Uri};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
@@ -22,6 +22,16 @@ use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
 type ProxyBody = BoxBody<Bytes, std::io::Error>;
+
+const CORS_ALLOW_METHODS: &str = "GET, HEAD, PUT, PATCH, POST, DELETE, OPTIONS";
+const CORS_ALLOW_HEADERS: &str = "authorization, x-client-info, apikey, content-type, prefer, range, accept-profile, content-profile, x-supabase-api-version";
+const CORS_EXPOSE_HEADERS: &str = "content-range, x-supabase-api-version";
+
+#[derive(Debug, Clone, Default)]
+pub struct ProxySnapshot {
+    pub routes: BTreeMap<String, RouteConfig>,
+    pub supabase_api_keys: Vec<String>,
+}
 
 struct ReceiverBody {
     rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
@@ -44,20 +54,20 @@ pub struct ProxyRuntime {
     listen: String,
     listening: bool,
     last_error: Option<String>,
-    routes_tx: watch::Sender<Arc<BTreeMap<String, RouteConfig>>>,
+    snapshot_tx: watch::Sender<Arc<ProxySnapshot>>,
     stop_tx: Option<watch::Sender<bool>>,
     task: Option<JoinHandle<()>>,
 }
 
 impl ProxyRuntime {
     pub fn new() -> Self {
-        let (routes_tx, _routes_rx) = watch::channel(Arc::new(BTreeMap::new()));
+        let (snapshot_tx, _rx) = watch::channel(Arc::new(ProxySnapshot::default()));
         Self {
             enabled: false,
             listen: "0.0.0.0:18080".to_string(),
             listening: false,
             last_error: None,
-            routes_tx,
+            snapshot_tx,
             stop_tx: None,
             task: None,
         }
@@ -65,10 +75,14 @@ impl ProxyRuntime {
 
     pub async fn apply_config(&mut self, cfg: &ProxyConfig) {
         self.enabled = cfg.enabled;
-        let _ = self.routes_tx.send(Arc::new(cfg.routes.clone()));
+        self.snapshot_tx.send_replace(Arc::new(ProxySnapshot {
+            routes: cfg.routes.clone(),
+            supabase_api_keys: cfg.supabase_api_keys.clone(),
+        }));
 
-        let needs_restart =
-            !cfg.enabled || self.listen != cfg.listen || self.task.as_ref().map(|h| h.is_finished()).unwrap_or(true);
+        let needs_restart = !cfg.enabled
+            || self.listen != cfg.listen
+            || self.task.as_ref().map(|h| h.is_finished()).unwrap_or(true);
 
         if !needs_restart {
             return;
@@ -85,8 +99,8 @@ impl ProxyRuntime {
         match TcpListener::bind(&cfg.listen).await {
             Ok(listener) => {
                 let (stop_tx, stop_rx) = watch::channel(false);
-                let routes_rx = self.routes_tx.subscribe();
-                let handle = tokio::spawn(accept_loop(listener, routes_rx, stop_rx));
+                let snap_rx = self.snapshot_tx.subscribe();
+                let handle = tokio::spawn(accept_loop(listener, snap_rx, stop_rx));
                 self.stop_tx = Some(stop_tx);
                 self.task = Some(handle);
                 self.listening = true;
@@ -120,7 +134,7 @@ impl ProxyRuntime {
             enabled: self.enabled,
             listening,
             listen: self.listen.clone(),
-            routes: (*self.routes_tx.borrow()).as_ref().clone(),
+            routes: self.snapshot_tx.borrow().routes.clone(),
             last_error: self.last_error.clone(),
         }
     }
@@ -130,7 +144,7 @@ pub type SharedProxyRuntime = Arc<Mutex<ProxyRuntime>>;
 
 async fn accept_loop(
     listener: TcpListener,
-    routes_rx: watch::Receiver<Arc<BTreeMap<String, RouteConfig>>>,
+    snap_rx: watch::Receiver<Arc<ProxySnapshot>>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -138,12 +152,12 @@ async fn accept_loop(
             res = listener.accept() => {
                 match res {
                     Ok((stream, peer_addr)) => {
-                        let routes = routes_rx.borrow().clone();
+                        let snap = snap_rx.borrow().clone();
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
                             let svc = service_fn(move |req| {
-                                let r = routes.clone();
-                                async move { Ok::<_, std::convert::Infallible>(handle_request(req, peer_addr, r).await) }
+                                let s = snap.clone();
+                                async move { Ok::<_, std::convert::Infallible>(handle_request(req, peer_addr, s).await) }
                             });
                             let _ = hyper::server::conn::http1::Builder::new()
                                 .preserve_header_case(false)
@@ -167,9 +181,9 @@ async fn accept_loop(
 }
 
 async fn handle_request(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     peer_addr: SocketAddr,
-    routes: Arc<BTreeMap<String, RouteConfig>>,
+    snap: Arc<ProxySnapshot>,
 ) -> Response<ProxyBody> {
     let path = req.uri().path().to_string();
 
@@ -177,12 +191,12 @@ async fn handle_request(
         return json_response(StatusCode::OK, r#"{"ok":true}"#);
     }
 
-    let matched = match_route(&routes, &path);
+    let matched = match_route(&snap.routes, &path);
     let (prefix, route) = match matched {
         Some(pair) => pair,
         None => {
             if path == "/" {
-                return html_response(StatusCode::OK, render_portal_html(&routes));
+                return html_response(StatusCode::OK, render_portal_html(&snap.routes));
             }
             return text_response(
                 StatusCode::NOT_FOUND,
@@ -191,33 +205,147 @@ async fn handle_request(
         }
     };
 
+    // CORS preflight handling for Supabase / browser game APIs.
+    if route.cors && req.method() == Method::OPTIONS {
+        return cors_preflight_response();
+    }
+
+    // Kong-compatible Supabase API key validation and Authorization fallback injection.
+    if route.supabase_apikey_auth && !is_open_auth_path(&path) {
+        if !snap.supabase_api_keys.is_empty() {
+            let extracted = extract_supabase_apikey(
+                req.headers(),
+                req.uri().query(),
+                &snap.supabase_api_keys,
+            );
+            match extracted {
+                Some(apikey) if snap.supabase_api_keys.iter().any(|k| k == &apikey) => {
+                    if !req.headers().contains_key(AUTHORIZATION) {
+                        if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {}", apikey)) {
+                            req.headers_mut().insert(AUTHORIZATION, hv);
+                        }
+                    }
+                }
+                _ => {
+                    let mut resp = json_response(
+                        StatusCode::UNAUTHORIZED,
+                        r#"{"message":"Invalid API key"}"#,
+                    );
+                    if route.cors {
+                        apply_cors_headers(resp.headers_mut());
+                    }
+                    return resp;
+                }
+            }
+        }
+    }
+
     let is_upgrade = is_websocket_upgrade(&req);
     if prefix != "/"
         && path == prefix
         && (route.static_dir.is_some() || route.strip_prefix)
         && (req.method() == Method::GET || req.method() == Method::HEAD)
         && !is_upgrade
+        && !route.supabase_apikey_auth
     {
         let mut loc = format!("{}/", prefix);
         if let Some(q) = req.uri().query() {
             loc.push('?');
             loc.push_str(q);
         }
-        return redirect_response(StatusCode::TEMPORARY_REDIRECT, &loc);
+        let mut resp = redirect_response(StatusCode::TEMPORARY_REDIRECT, &loc);
+        if route.cors {
+            apply_cors_headers(resp.headers_mut());
+        }
+        return resp;
     }
 
-    if let Some(ref static_dir) = route.static_dir {
-        return serve_static(req.method(), &path, prefix, Path::new(static_dir)).await;
-    }
+    let mut resp = if let Some(ref static_dir) = route.static_dir {
+        serve_static(req.method(), &path, prefix, Path::new(static_dir)).await
+    } else if let Some(ref upstream) = route.upstream {
+        proxy_upstream(req, peer_addr, prefix, upstream, route.strip_prefix).await
+    } else {
+        text_response(
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "boxpilot proxy: route '{}' has neither upstream nor static_dir\n",
+                prefix
+            ),
+        )
+    };
 
-    if let Some(ref upstream) = route.upstream {
-        return proxy_upstream(req, peer_addr, prefix, upstream, route.strip_prefix).await;
+    if route.cors {
+        apply_cors_headers(resp.headers_mut());
     }
+    resp
+}
 
-    text_response(
-        StatusCode::BAD_GATEWAY,
-        format!("boxpilot proxy: route '{}' has neither upstream nor static_dir\n", prefix),
-    )
+pub fn is_open_auth_path(path: &str) -> bool {
+    path.starts_with("/auth/v1/health")
+        || path.starts_with("/auth/v1/verify")
+        || path.starts_with("/auth/v1/callback")
+        || path.starts_with("/auth/v1/authorize")
+        || path.starts_with("/auth/v1/.well-known/")
+}
+
+pub fn extract_supabase_apikey(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    valid_keys: &[String],
+) -> Option<String> {
+    if let Some(val) = headers.get("apikey").and_then(|v| v.to_str().ok()) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some(v) = pair.strip_prefix("apikey=") {
+                let decoded = percent_decode(v);
+                if !decoded.is_empty() {
+                    return Some(decoded);
+                }
+            }
+        }
+    }
+    if let Some(auth) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(tok) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
+            let trimmed = tok.trim();
+            if valid_keys.iter().any(|k| k == trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn cors_preflight_response() -> Response<ProxyBody> {
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header("access-control-allow-origin", "*")
+        .header("access-control-allow-methods", CORS_ALLOW_METHODS)
+        .header("access-control-allow-headers", CORS_ALLOW_HEADERS)
+        .header("access-control-expose-headers", CORS_EXPOSE_HEADERS)
+        .header("access-control-max-age", "86400")
+        .header(CONTENT_LENGTH, "0")
+        .body(empty_body())
+        .unwrap()
+}
+
+fn apply_cors_headers(headers: &mut HeaderMap) {
+    if !headers.contains_key("access-control-allow-origin") {
+        headers.insert(
+            "access-control-allow-origin",
+            HeaderValue::from_static("*"),
+        );
+    }
+    if !headers.contains_key("access-control-expose-headers") {
+        headers.insert(
+            "access-control-expose-headers",
+            HeaderValue::from_static(CORS_EXPOSE_HEADERS),
+        );
+    }
 }
 
 pub fn match_route<'a>(
@@ -255,7 +383,6 @@ pub fn rewrite_upstream_uri(uri: &Uri, prefix: &str, strip_prefix: bool) -> Stri
         } else if stripped.starts_with('/') {
             stripped
         } else {
-            // Unexpected fallback; keep leading slash
             return match uri.query() {
                 Some(q) => format!("/{}?{}", stripped, q),
                 None => format!("/{}", stripped),
@@ -323,7 +450,6 @@ async fn proxy_upstream(
         .cloned()
         .and_then(|v| v.to_str().ok().map(|s| s.to_string()));
 
-    // Keep connection driver alive (with upgrades enabled for WebSockets).
     if is_upgrade {
         tokio::spawn(async move {
             let _ = conn.with_upgrades().await;
@@ -397,7 +523,7 @@ async fn proxy_upstream(
 }
 
 fn set_forwarded_headers(
-    headers: &mut http::HeaderMap,
+    headers: &mut HeaderMap,
     prefix: &str,
     orig_host: Option<&str>,
     peer_addr: SocketAddr,
@@ -589,7 +715,7 @@ pub fn mime_type_for_path(path: &Path) -> &'static str {
 fn render_portal_html(routes: &BTreeMap<String, RouteConfig>) -> String {
     let mut items = String::new();
     if routes.is_empty() {
-        items.push_str("<p class=\"empty\">No routes mounted yet. Use <code>boxpilot proxy route /game --static-dir ...</code> or <code>--upstream 127.0.0.1:PORT</code>.</p>");
+        items.push_str("<p class=\"empty\">No routes mounted yet. Use <code>boxpilot proxy route /game --static-dir ...</code> or <code>boxpilot supabase up</code>.</p>");
     } else {
         items.push_str("<ul>");
         for (prefix, cfg) in routes {
@@ -717,6 +843,8 @@ mod tests {
             upstream: Some(u.to_string()),
             static_dir: None,
             strip_prefix,
+            cors: false,
+            supabase_apikey_auth: false,
         }
     }
 
@@ -783,6 +911,36 @@ mod tests {
         assert_eq!(
             mime_type_for_path(Path::new("index.html")),
             "text/html; charset=utf-8"
+        );
+    }
+
+    #[test]
+    fn test_supabase_open_auth_and_apikey_extraction() {
+        assert!(is_open_auth_path("/auth/v1/health"));
+        assert!(is_open_auth_path("/auth/v1/verify?token=abc"));
+        assert!(is_open_auth_path("/auth/v1/.well-known/jwks.json"));
+        assert!(!is_open_auth_path("/auth/v1/signup"));
+        assert!(!is_open_auth_path("/rest/v1/scores"));
+
+        let valid = vec!["anon-jwt".to_string(), "service-jwt".to_string()];
+        let mut h = HeaderMap::new();
+        h.insert("apikey", HeaderValue::from_static("anon-jwt"));
+        assert_eq!(
+            extract_supabase_apikey(&h, None, &valid).as_deref(),
+            Some("anon-jwt")
+        );
+
+        let empty = HeaderMap::new();
+        assert_eq!(
+            extract_supabase_apikey(&empty, Some("foo=1&apikey=service-jwt"), &valid).as_deref(),
+            Some("service-jwt")
+        );
+
+        let mut bearer_h = HeaderMap::new();
+        bearer_h.insert(AUTHORIZATION, HeaderValue::from_static("Bearer anon-jwt"));
+        assert_eq!(
+            extract_supabase_apikey(&bearer_h, None, &valid).as_deref(),
+            Some("anon-jwt")
         );
     }
 }

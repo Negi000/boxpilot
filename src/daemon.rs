@@ -494,7 +494,7 @@ async fn stop_entry(entry: &Arc<Mutex<RuntimeService>>) {
         let _ = tx.send(LoopSignal::Stop);
     }
     if let Some(handle) = task {
-        let _ = tokio::time::timeout(Duration::from_secs(6), handle).await;
+        let _ = tokio::time::timeout(Duration::from_secs(8), handle).await;
     }
     let mut rt = entry.lock().await;
     rt.state = "stopped".to_string();
@@ -701,7 +701,7 @@ async fn terminate_child(pid: u32, child: &mut tokio::process::Child) {
         let _ = child.start_kill();
     }
 
-    match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+    match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
         Ok(_) => return,
         Err(_) => {
             if pid > 0 {

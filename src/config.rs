@@ -15,6 +15,7 @@ pub struct StatePaths {
     pub logs_dir: PathBuf,
     pub bins_dir: PathBuf,
     pub certs_dir: PathBuf,
+    pub supabase_dir: PathBuf,
 }
 
 impl StatePaths {
@@ -39,6 +40,7 @@ impl StatePaths {
         let logs_dir = home.join("logs");
         let bins_dir = home.join("bin");
         let certs_dir = home.join("certs");
+        let supabase_dir = home.join("supabase");
         Self {
             home,
             config,
@@ -48,6 +50,7 @@ impl StatePaths {
             logs_dir,
             bins_dir,
             certs_dir,
+            supabase_dir,
         }
     }
 
@@ -58,6 +61,8 @@ impl StatePaths {
             .with_context(|| format!("failed to create bin dir {}", self.bins_dir.display()))?;
         fs::create_dir_all(&self.certs_dir)
             .with_context(|| format!("failed to create certs dir {}", self.certs_dir.display()))?;
+        fs::create_dir_all(&self.supabase_dir)
+            .with_context(|| format!("failed to create supabase dir {}", self.supabase_dir.display()))?;
         Ok(())
     }
 
@@ -94,6 +99,8 @@ pub struct ProxyConfig {
     pub listen: String,
     #[serde(default)]
     pub routes: BTreeMap<String, RouteConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supabase_api_keys: Vec<String>,
 }
 
 impl Default for ProxyConfig {
@@ -102,6 +109,7 @@ impl Default for ProxyConfig {
             enabled: false,
             listen: default_proxy_listen(),
             routes: BTreeMap::new(),
+            supabase_api_keys: Vec::new(),
         }
     }
 }
@@ -114,6 +122,10 @@ pub struct RouteConfig {
     pub static_dir: Option<String>,
     #[serde(default = "default_true")]
     pub strip_prefix: bool,
+    #[serde(default)]
+    pub cors: bool,
+    #[serde(default)]
+    pub supabase_apikey_auth: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, ValueEnum)]
@@ -268,6 +280,8 @@ pub fn sample_config_toml() -> &'static str {
 # Add proxy routes:
 #   boxpilot proxy route /game --static-dir /root/my-game
 #   boxpilot proxy route /ai --upstream 127.0.0.1:8000
+# Or launch Docker-free Supabase Core:
+#   boxpilot supabase up
 
 [proxy]
 enabled = false
@@ -308,20 +322,25 @@ mod tests {
         let mut cfg = Config::default();
         cfg.proxy.enabled = true;
         cfg.proxy.listen = "127.0.0.1:18080".to_string();
+        cfg.proxy.supabase_api_keys = vec!["anon-key".to_string(), "service-key".to_string()];
         cfg.proxy.routes.insert(
             "/game".to_string(),
             RouteConfig {
                 upstream: None,
                 static_dir: Some("/root/game".to_string()),
                 strip_prefix: true,
+                cors: false,
+                supabase_apikey_auth: false,
             },
         );
         cfg.proxy.routes.insert(
-            "/ai".to_string(),
+            "/rest/v1".to_string(),
             RouteConfig {
-                upstream: Some("127.0.0.1:8000".to_string()),
+                upstream: Some("127.0.0.1:13000".to_string()),
                 static_dir: None,
                 strip_prefix: true,
+                cors: true,
+                supabase_apikey_auth: true,
             },
         );
 

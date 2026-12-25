@@ -7,7 +7,7 @@ use crate::daemon::{ensure_daemon_running, is_daemon_running, run_daemon, send_r
 use crate::doctor::{self, format_bytes};
 use crate::protocol::{ProxyStatus, Request, ServiceStatus};
 use crate::tunnel::{
-    ensure_cloudflared, extract_trycloudflare_url, fetch_to_stdout_or_file, TUNNEL_SERVICE_NAME,
+    ensure_cloudflared, extract_trycloudflare_url, fetch_request, TUNNEL_SERVICE_NAME,
 };
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -129,9 +129,23 @@ pub enum Commands {
         #[command(subcommand)]
         action: TunnelCommands,
     },
-    /// Download an HTTP/HTTPS URL using built-in Rust TLS (no curl/wget/ca-certs needed)
+    /// Manage Docker-free self-hosted Supabase Core (PostgreSQL + PostgREST + Auth)
+    Supabase {
+        #[command(subcommand)]
+        action: SupabaseCommands,
+    },
+    /// Send an HTTP/HTTPS request using built-in Rust TLS (no curl/wget/ca-certs needed)
     Fetch {
         url: String,
+        /// HTTP method (GET, POST, PATCH, DELETE, etc.)
+        #[arg(short = 'X', long = "method", default_value = "GET")]
+        method: String,
+        /// Request header ('Name: Value'), repeatable
+        #[arg(short = 'H', long = "header")]
+        headers: Vec<String>,
+        /// Request body string
+        #[arg(short = 'd', long = "data")]
+        data: Option<String>,
         /// Optional output file path (prints to stdout when omitted)
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
@@ -212,6 +226,42 @@ pub enum TunnelCommands {
     Status,
     /// Stop and remove the tunnel service
     Stop,
+}
+
+#[derive(Subcommand)]
+pub enum SupabaseCommands {
+    /// Provision and start PostgreSQL (+ optional pgvector), Auth, PostgREST, and API gateway
+    Up {
+        /// Public base URL for Auth callbacks/issuer (defaults to http://127.0.0.1:<proxy_port>)
+        #[arg(long)]
+        public_url: Option<String>,
+        /// Skip attempting optional pgvector package installation
+        #[arg(long)]
+        no_pgvector: bool,
+    },
+    /// Show status and memory RSS of Supabase services
+    Status,
+    /// Print Supabase URL, anon/service_role keys, and DATABASE_URL
+    Keys {
+        #[arg(long, conflicts_with = "json")]
+        env: bool,
+        #[arg(long, conflicts_with = "env")]
+        json: bool,
+    },
+    /// Execute SQL against the Supabase database and reload PostgREST schema cache
+    Sql {
+        /// Inline SQL query
+        query: Option<String>,
+        /// Path to a .sql file
+        #[arg(short = 'f', long = "file")]
+        file: Option<PathBuf>,
+    },
+    /// Stop Supabase services (preserves data unless --purge is passed)
+    Down {
+        /// Delete database data directory and generated secrets
+        #[arg(long)]
+        purge: bool,
+    },
 }
 
 pub fn run_entrypoint() -> Result<()> {
@@ -414,8 +464,34 @@ pub fn run_entrypoint() -> Result<()> {
         Commands::Tunnel { action } => {
             handle_tunnel_command(&paths, action)?;
         }
-        Commands::Fetch { url, output } => {
-            fetch_to_stdout_or_file(&url, output.as_deref())?;
+        Commands::Supabase { action } => match action {
+            SupabaseCommands::Up {
+                public_url,
+                no_pgvector,
+            } => {
+                crate::supabase::supabase_up(&paths, public_url, !no_pgvector)?;
+            }
+            SupabaseCommands::Status => {
+                crate::supabase::supabase_status(&paths)?;
+            }
+            SupabaseCommands::Keys { env, json } => {
+                crate::supabase::supabase_keys(&paths, env, json)?;
+            }
+            SupabaseCommands::Sql { query, file } => {
+                crate::supabase::supabase_sql(&paths, query, file)?;
+            }
+            SupabaseCommands::Down { purge } => {
+                crate::supabase::supabase_down(&paths, purge)?;
+            }
+        },
+        Commands::Fetch {
+            url,
+            method,
+            headers,
+            data,
+            output,
+        } => {
+            fetch_request(&method, &url, &headers, data.as_deref(), output.as_deref())?;
         }
         Commands::Top { once, interval_ms } => {
             crate::tui::run_top(&paths, once, interval_ms)?;
@@ -430,7 +506,7 @@ pub fn run_entrypoint() -> Result<()> {
                 anyhow::bail!("{}", resp.message);
             }
             println!("{}", resp.message);
-            let deadline = Instant::now() + Duration::from_secs(6);
+            let deadline = Instant::now() + Duration::from_secs(9);
             while Instant::now() < deadline && is_daemon_running(&paths) {
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -558,6 +634,8 @@ fn handle_proxy_command(paths: &StatePaths, action: ProxyCommands) -> Result<()>
                     upstream: Some(normalize_upstream_addr(&u)?),
                     static_dir: None,
                     strip_prefix: !no_strip_prefix,
+                    cors: false,
+                    supabase_apikey_auth: false,
                 },
                 (None, Some(d)) => {
                     let abs = fs::canonicalize(&d)
@@ -569,6 +647,8 @@ fn handle_proxy_command(paths: &StatePaths, action: ProxyCommands) -> Result<()>
                         upstream: None,
                         static_dir: Some(abs.to_string_lossy().into_owned()),
                         strip_prefix: true,
+                        cors: false,
+                        supabase_apikey_auth: false,
                     }
                 }
                 _ => anyhow::bail!("specify exactly one of --upstream or --static-dir"),

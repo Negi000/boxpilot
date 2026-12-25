@@ -1,7 +1,7 @@
 use crate::config::StatePaths;
 use anyhow::{Context, Result};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -59,38 +59,90 @@ pub fn fetch_to_file(url: &str, dest: &Path, mode: Option<u32>) -> Result<u64> {
     Ok(bytes)
 }
 
-pub fn fetch_to_stdout_or_file(url: &str, out: Option<&Path>) -> Result<()> {
-    if let Some(dest) = out {
-        let bytes = fetch_to_file(url, dest, None)?;
-        eprintln!("saved {} bytes to {}", bytes, dest.display());
-        return Ok(());
+pub fn fetch_request(
+    method: &str,
+    url: &str,
+    headers: &[String],
+    data: Option<&str>,
+    out: Option<&Path>,
+) -> Result<()> {
+    let method_upper = method.to_ascii_uppercase();
+    if method_upper == "GET" && headers.is_empty() && data.is_none() {
+        if let Some(dest) = out {
+            let bytes = fetch_to_file(url, dest, None)?;
+            eprintln!("saved {} bytes to {}", bytes, dest.display());
+            return Ok(());
+        }
     }
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
         .build();
-    let resp = agent
-        .get(url)
-        .call()
-        .with_context(|| format!("request failed for {}", url))?;
-    let mut reader = resp.into_reader();
-    let stdout = io::stdout();
-    let mut handle = stdout.lock();
-    io::copy(&mut reader, &mut handle)?;
-    handle.flush()?;
-    Ok(())
+
+    let mut req = agent.request(&method_upper, url);
+    for h in headers {
+        let (k, v) = h
+            .split_once(':')
+            .with_context(|| format!("invalid header '{}': expected 'Name: Value'", h))?;
+        req = req.set(k.trim(), v.trim());
+    }
+
+    let call_res = if let Some(body) = data {
+        req.send_string(body)
+    } else {
+        req.call()
+    };
+
+    match call_res {
+        Ok(resp) => {
+            if let Some(dest) = out {
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut reader = resp.into_reader();
+                let mut file = File::create(dest)?;
+                let bytes = io::copy(&mut reader, &mut file)?;
+                file.flush()?;
+                eprintln!("saved {} bytes to {}", bytes, dest.display());
+            } else {
+                let mut reader = resp.into_reader();
+                let stdout = io::stdout();
+                let mut handle = stdout.lock();
+                io::copy(&mut reader, &mut handle)?;
+                handle.flush()?;
+            }
+            Ok(())
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let mut body = String::new();
+            let _ = resp.into_reader().read_to_string(&mut body);
+            if !body.is_empty() {
+                eprintln!("HTTP {}: {}", code, body);
+            } else {
+                eprintln!("HTTP {}", code);
+            }
+            anyhow::bail!("request failed with HTTP {}", code);
+        }
+        Err(ureq::Error::Transport(t)) => {
+            anyhow::bail!("request transport error for {}: {}", url, t);
+        }
+    }
 }
 
-pub fn ensure_cloudflared(paths: &StatePaths) -> Result<(PathBuf, PathBuf)> {
+pub fn ensure_cacert(paths: &StatePaths) -> Result<PathBuf> {
     paths.ensure_dirs()?;
-
     let cert_path = paths.certs_dir.join("cacert.pem");
     if !cert_path.exists() {
         eprintln!("downloading CA bundle -> {}", cert_path.display());
         let bytes = fetch_to_file(CACERT_URL, &cert_path, Some(0o644))?;
         eprintln!("downloaded cacert.pem ({} bytes)", bytes);
     }
+    Ok(cert_path)
+}
+
+pub fn ensure_cloudflared(paths: &StatePaths) -> Result<(PathBuf, PathBuf)> {
+    let cert_path = ensure_cacert(paths)?;
 
     let bin_path = paths.bins_dir.join("cloudflared");
     if !bin_path.exists() {
